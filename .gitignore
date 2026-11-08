@@ -3,6 +3,26 @@
 build/
 out/
 classes/
+.gradle-cache/
+
+# Locally generated BTW / Minecraft development inputs
+/BTWSRC/
+/build_BTW/
+/custom_mappings/
+/libs/
+/mavenRepo/
+
+# Local notes, game data and packages
+/.local/
+/dist/
+/saves/
+/screenshots/
+/neodymium-lod/
+*.log
+*.mca
+*.jar
+*.zip
+!/gradle/wrapper/gradle-wrapper.jar
 
 # eclipse
 *.launch

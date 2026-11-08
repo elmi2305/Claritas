@@ -1,3 +1,6 @@
+/* Derived from BTW-Community/Neodymium feature/slop-od, commit 5aee3d831c0fd5f048fc7f10ee2be85942b58ea0.
+ * Copyright (C) makamys, Arminias and Neodymium contributors. SPDX-License-Identifier: LGPL-3.0-only
+ * Adapted for Claritas. See COPYING.LGPL and COPYING.GPL. */
 package makamys.neodymium.lod;
 
 /**
@@ -13,6 +16,10 @@ public final class LodSample {
 
     public final int chunkX, chunkZ;
     public final int source;
+    /** Minimum supported cell level for intentionally sparse, distant density samples. */
+    public int minLevel;
+    public LodVegetation vegetation;
+    public final long[] detached = new long[256];
     /** Top face height (block y + 1) per column, index {@code z << 4 | x}. 0 = nothing there. */
     public final short[] height = new short[256];
     public final short[] block = new short[256];

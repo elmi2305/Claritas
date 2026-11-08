@@ -3,14 +3,30 @@ package makamys.neodymium.mixin.lod;
 import makamys.neodymium.lod.LodGenerator;
 import net.minecraft.server.MinecraftServer;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /** Runs the LOD terrain generator at the end of each (integrated) server tick. */
 @Mixin(MinecraftServer.class)
 public class MinecraftServerLodMixin {
     private long nd$tickStart;
+
+    @Unique private volatile boolean claritas$stopped;
+
+    // Publish shutdown after save and singleton cleanup, regardless of who owns the cleanup hook.
+    @Inject(method = "run", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/MinecraftServer;systemExitNow()V"))
+    private void claritas$publishShutdown(CallbackInfo ci) {
+        claritas$stopped = true;
+    }
+
+    @Inject(method = "isServerStopped", at = @At("HEAD"), cancellable = true)
+    private void claritas$serverStopped(CallbackInfoReturnable<Boolean> cir) {
+        cir.setReturnValue(claritas$stopped);
+    }
 
     @Inject(method = "tick", at = @At("HEAD"))
     private void nd$onTickStart(CallbackInfo ci) {

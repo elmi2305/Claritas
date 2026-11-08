@@ -16,15 +16,25 @@
     "TessellatorAccessor",
     "lod.ChunkLodMixin",
     "lod.GameSettingsLodMixin",
-    "lod.EntityRendererLodMixin",
     "lod.MinecraftServerLodMixin",
-    "lod.TranslucentEdgeLodMixin"
+    "lod.TranslucentEdgeLodMixin",
+    "lod.ChunkGeneratorMixin",
+    "lod.ChunkSendMixin",
+    "lod.IntCacheMixin",
+    "lod.NoiseArrayMixin"
   ],
   "injectors": {
     "defaultRequire": 1,
     "maxShiftBy": 5
   },
   "client": [
-    "MixinGuiMainMenu"
+    "MixinGuiMainMenu",
+    "lod.ChunkUnloadMixin",
+    "lod.FluidHeightMixin",
+    "lod.RenderListMixin",
+    "lod.ChunkLightCacheMixin",
+    "lod.FrustumMixin",
+    "lod.ClippingHelperMixin",
+    "lod.VideoSettingsMixin"
   ]
 }

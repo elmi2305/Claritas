@@ -1,3 +1,6 @@
+/* Derived from BTW-Community/Neodymium feature/slop-od, commit 5aee3d831c0fd5f048fc7f10ee2be85942b58ea0.
+ * Copyright (C) makamys, Arminias and Neodymium contributors. SPDX-License-Identifier: LGPL-3.0-only
+ * Adapted for Claritas. See COPYING.LGPL and COPYING.GPL. */
 package makamys.neodymium.lod;
 
 /**

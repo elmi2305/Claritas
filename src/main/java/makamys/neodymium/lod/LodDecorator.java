@@ -1,3 +1,6 @@
+/* Derived from BTW-Community/Neodymium feature/slop-od, commit 5aee3d831c0fd5f048fc7f10ee2be85942b58ea0.
+ * Copyright (C) makamys, Arminias and Neodymium contributors. SPDX-License-Identifier: LGPL-3.0-only
+ * Adapted for Claritas. See COPYING.LGPL and COPYING.GPL. */
 package makamys.neodymium.lod;
 
 import net.minecraft.src.*;
@@ -19,7 +22,12 @@ public final class LodDecorator {
     private static final boolean DEBUG_OFF = Boolean.getBoolean("neodymium.lod.debugNoDecorate");
 
     public static void decorate(LodSample s) {
-        if (DEBUG_OFF)
+        decorate(s,15);
+    }
+
+    /** Population writes at +8,+8: four different populators contribute to a chunk. */
+    public static void decorate(LodSample s,int missingQuadrants) {
+        if (DEBUG_OFF || !LodManager.allowsSyntheticDecoration())
             return;
         int snowId = Block.snow != null ? Block.snow.blockID : -1;
         int iceId = Block.ice != null ? Block.ice.blockID : -1;
@@ -30,6 +38,7 @@ public final class LodDecorator {
 
         for (int z = 0; z < 16; z++) {
             for (int x = 0; x < 16; x++) {
+                if((missingQuadrants & (1<<((x>=8?1:0)+(z>=8?2:0))))==0)continue;
                 int i = z << 4 | x;
                 int ground = s.height[i];
                 if (ground <= 0)
@@ -69,9 +78,10 @@ public final class LodDecorator {
                         if (iceId > 0) {
                             s.block[i] = s.sideBlock[i] = (short) iceId;
                             s.meta[i] = s.sideMeta[i] = 0;
-                            s.depth[i] = 0;
+                            // Keep the sampled sea floor under translucent ice.
                         }
-                    } else if (snowId > 0 && b != null && b.blockMaterial != Material.lava && id != snowId) {
+                    } else if (snowId > 0 && b != null && b.blockMaterial != Material.lava
+                            && b.blockMaterial != Material.ice && id != snowId) {
                         if (s.groundHeight[i] < s.height[i] || s.groundBlock[i] == id) {
                             s.groundBlock[i] = (short) snowId; // snow on the ground under the trees too
                             s.groundMeta[i] = 0;
@@ -81,6 +91,7 @@ public final class LodDecorator {
                         s.sideMeta[i] = s.meta[i];
                         s.block[i] = (short) snowId;
                         s.meta[i] = 0;
+                        s.height[i]++; // A layer occupies the block above the original surface.
                     }
                 }
             }

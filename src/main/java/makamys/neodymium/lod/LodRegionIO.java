@@ -1,3 +1,6 @@
+/* Derived from BTW-Community/Neodymium feature/slop-od, commit 5aee3d831c0fd5f048fc7f10ee2be85942b58ea0.
+ * Copyright (C) makamys, Arminias and Neodymium contributors. SPDX-License-Identifier: LGPL-3.0-only
+ * Adapted for Claritas. See COPYING.LGPL and COPYING.GPL. */
 package makamys.neodymium.lod;
 
 import java.io.*;
@@ -13,7 +16,7 @@ import static makamys.neodymium.lod.LodMath.*;
 /** Reads and writes LOD regions (16x16 tiles of one level) as small gzip files. Thread-safe (no state). */
 public final class LodRegionIO {
     private static final int MAGIC = 0x4E444C44; // "NDLD"
-    private static final int VERSION = 8; // bump when sampling/colors change, so old caches are rebuilt
+    private static final int VERSION = 15; // detached terrain and ground sampled separately
 
     /** An immutable copy of a tile's cells, safe to hand to another thread. */
     public static final class TileData {
@@ -23,9 +26,11 @@ public final class LodRegionIO {
         public final short[] topState, sideState, ground;
         public final int[] groundColor;
         public final byte[] flags;
+        public final long[] detached;
+        public LodVegetation vegetation;
 
         public TileData(int level, int tx, int tz, short[] height, int[] color, int[] aux, short[] topState, short[] sideState,
-                        short[] ground, int[] groundColor, byte[] flags) {
+                        short[] ground, int[] groundColor, byte[] flags, long[] detached) {
             this.ground = ground;
             this.groundColor = groundColor;
             this.level = level;
@@ -37,11 +42,14 @@ public final class LodRegionIO {
             this.topState = topState;
             this.sideState = sideState;
             this.flags = flags;
+            this.detached = detached;
         }
 
         public static TileData copyOf(LodTile t) {
-            return new TileData(t.level, t.tx, t.tz, t.height.clone(), t.color.clone(), t.aux.clone(),
-                    t.topState.clone(), t.sideState.clone(), t.ground.clone(), t.groundColor.clone(), t.flags.clone());
+            TileData copy=new TileData(t.level, t.tx, t.tz, t.height.clone(), t.color.clone(), t.aux.clone(),
+                    t.topState.clone(), t.sideState.clone(), t.ground.clone(), t.groundColor.clone(), t.flags.clone(),
+                    t.detached.clone());
+            copy.vegetation=t.vegetation;return copy;
         }
     }
 
@@ -84,7 +92,15 @@ public final class LodRegionIO {
                     gr[i] = in.readShort();
                 for (int i = 0; i < CELL_COUNT; i++)
                     gc[i] = in.readInt();
-                out.add(new TileData(level, (rx << REGION_SHIFT) + lx, (rz << REGION_SHIFT) + lz, h, c, a, ts, ss, gr, gc, fl));
+                long[] detached = new long[CELL_COUNT];
+                int detachedCount = in.readUnsignedShort();
+                if (detachedCount > CELL_COUNT)
+                    throw new IOException("Invalid detached surface count: " + detachedCount);
+                for (int i = 0; i < detachedCount; i++)
+                    detached[in.readUnsignedByte()] = in.readLong();
+                TileData tile=new TileData(level, (rx << REGION_SHIFT) + lx, (rz << REGION_SHIFT) + lz, h, c, a, ts, ss, gr, gc, fl, detached);
+                if(level==0 && in.readBoolean())tile.vegetation=LodVegetation.read(in);
+                out.add(tile);
             }
         }
         return out;
@@ -125,6 +141,18 @@ public final class LodRegionIO {
                     out.writeShort(t.ground[i]);
                 for (int i = 0; i < CELL_COUNT; i++)
                     out.writeInt(t.groundColor[i]);
+                int detachedCount = 0;
+                for (long surface : t.detached)
+                    if (surface != 0)
+                        detachedCount++;
+                out.writeShort(detachedCount);
+                for (int i = 0; i < CELL_COUNT; i++) {
+                    if (t.detached[i] != 0) {
+                        out.writeByte(i);
+                        out.writeLong(t.detached[i]);
+                    }
+                }
+                if(level==0){out.writeBoolean(t.vegetation!=null);if(t.vegetation!=null)t.vegetation.write(out);}
             }
         }
         Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);

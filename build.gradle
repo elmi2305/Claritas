@@ -26,9 +26,6 @@ repositories {
         url = 'https://maven.glass-launcher.net/babric'
     }
     maven {
-        url file('mavenRepo')
-    }
-    maven {
         url = "https://api.modrinth.com/maven"
     }
     maven {
@@ -63,7 +60,6 @@ dependencies {
     implementation "org.lwjgl.lwjgl:lwjgl:${lwjglVersion}"
     implementation "org.lwjgl.lwjgl:lwjgl-platform:${lwjglVersion}"
 
-    implementation fileTree(dir: "libs", include: "**.zip")
 
     implementation "net.sf.trove4j:trove4j:3.0.3"
     include "net.sf.trove4j:trove4j:3.0.3"
@@ -125,6 +121,17 @@ jar {
     from("LICENSE") {
         rename { "${it}_${project.archivesBaseName}"}
     }
+    from("COPYING.GPL", "COPYING.LGPL")
+    from("third_party") {
+        into "third_party"
+    }
+}
+
+tasks.named("sourcesJar", Jar) {
+    from("LICENSE", "COPYING.GPL", "COPYING.LGPL")
+    from("third_party") {
+        into "third_party"
+    }
 }
 
 remapJar {
@@ -141,8 +148,9 @@ tasks.register('copyBtwJar', Copy) {
     def depInter = dependencies.create("maven.modrinth:btwce:${project.btw_version}:intermediary")
     def depDoc = dependencies.create("maven.modrinth:btwce:${project.btw_version}:javadoc")
     def depMappings = dependencies.create("btw.community:mappings:1.0.3")
+    def depRemapper = dependencies.create("net.fabricmc:tiny-remapper:0.8.6:fat")
 
-    def config = configurations.detachedConfiguration(depInter, depDoc, depMappings)
+    def config = configurations.detachedConfiguration(depInter, depDoc, depMappings, depRemapper)
     config.transitive = false
 
     from config
@@ -155,20 +163,10 @@ tasks.register('copyBtwJar', Copy) {
         if (fileName.contains("mappings")) {
             return "BTW-CE-mappings.jar"
         }
-        return "BTW-CE-Intermediary.jar"
-    }
-}
-
-// Forward -Dneodymium.* properties (e.g. -Dneodymium.autotest=true) from the Gradle command line to the game JVM.
-tasks.withType(net.fabricmc.loom.task.RunGameTask).configureEach {
-    System.properties.each { k, v ->
-        if (k.toString().startsWith("neodymium.")) {
-            jvmArgs "-D${k}=${v}"
+        if (fileName.startsWith("tiny-remapper-")) {
+            return "tiny-remapper.jar"
         }
-    }
-    // Window size for screenshots, e.g. -Dneodymium.autotest.width=1600 -Dneodymium.autotest.height=900
-    if (System.getProperty("neodymium.autotest.width") != null) {
-        args "--width", System.getProperty("neodymium.autotest.width"), "--height", System.getProperty("neodymium.autotest.height", "900")
+        return "BTW-CE-Intermediary.jar"
     }
 }
 

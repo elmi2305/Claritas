@@ -1,3 +1,6 @@
+/* Derived from BTW-Community/Neodymium feature/slop-od, commit 5aee3d831c0fd5f048fc7f10ee2be85942b58ea0.
+ * Copyright (C) makamys, Arminias and Neodymium contributors. SPDX-License-Identifier: LGPL-3.0-only
+ * Adapted for Claritas. See COPYING.LGPL and COPYING.GPL. */
 package makamys.neodymium.lod;
 
 import net.minecraft.src.Block;
@@ -9,6 +12,7 @@ import net.minecraft.src.NBTTagList;
 
 /** Extracts {@link LodSample}s from loaded chunks, saved chunk NBT, or raw generator output. */
 public final class LodSampler {
+    private static final int DETACHED_AIR_GAP = 24;
     private LodSampler() {}
 
     /** Block access for one column: id and metadata at a height. */
@@ -67,7 +71,7 @@ public final class LodSampler {
             int id = col.id(y);
             if (!isSurface(id))
                 continue;
-            int meta = col.meta(y);
+            int meta = visibleMeta(id,col.meta(y));
             if (Block.snow != null && id == Block.snow.blockID && y > 1) {
                 // BTW lets snow settle on top of grass tufts and flowers: from afar that is snowy ground.
                 int below = col.id(y - 1);
@@ -121,9 +125,9 @@ public final class LodSampler {
                 int under = col.id(y - 1);
                 if (under > 0) {
                     s.sideBlock[i] = (short) under;
-                    s.sideMeta[i] = (byte) col.meta(y - 1);
+                    s.sideMeta[i] = (byte) visibleMeta(under,col.meta(y - 1));
                 }
-            } else if (isWater(id)) {
+            } else if (isWater(id) || Block.blocksList[id].blockMaterial == Material.ice) {
                 int d = 1;
                 int fy = y - 1;
                 while (fy >= 0 && isWater(col.id(fy))) {
@@ -141,28 +145,79 @@ public final class LodSampler {
     }
 
     /** Samples a loaded chunk. Must be called on the thread that owns the chunk. */
+    static int visibleMeta(int id,int meta) {
+        return Block.blocksList[id] instanceof net.minecraft.src.BlockLeaves ? meta&3 : meta;
+    }
+
+    private static int state(Column col, int y, int id) {
+        return id << 4 | visibleMeta(id, col.meta(y));
+    }
+
+    /** Split at a substantial vertical air gap beneath a solid surface. Leave small caves and
+     * ordinary tree crowns to the existing terrain and vegetation sampling paths. */
+    private static void scanFull(LodSample sample, int i, Column col, int top, LodVegetation.Builder detail) {
+        int roof = -1, base = -1, roofId = 0, baseId = 0;
+        int groundTop = top;
+        for (int y = top; y >= 0; --y) {
+            int id = col.id(y);
+            if (isSurface(id)) {
+                if (roof < 0 && !isTree(id) && !Block.blocksList[id].blockMaterial.isLiquid()) {
+                    roof = y;
+                    roofId = id;
+                }
+                base = y;
+                baseId = id;
+            } else if (roof >= 0 && base - y >= DETACHED_AIR_GAP) {
+                sample.detached[i] = DetachedSurface.pack(base, roof + 1, state(col, roof, roofId),
+                        state(col, base, baseId), sample.biome[i] & 255);
+                groundTop = y;
+                break;
+            }
+        }
+        scan(sample, i, col, groundTop);
+        detail.scan(i, col, top, sample.biome[i] & 255, sample.detached[i]);
+    }
+
     public static LodSample sample(Chunk chunk, int source) {
+        return sample(chunk,source,-1);
+    }
+
+    static LodSample sample(Chunk chunk, int source, int flatBaseHeight) {
         LodSample s = new LodSample(chunk.xPosition, chunk.zPosition, source);
         int top = chunk.getTopFilledSegment() + 15;
         byte[] biomes = chunk.getBiomeArray();
+        LodVegetation.Builder vegetation=new LodVegetation.Builder(flatBaseHeight);
         for (int z = 0; z < 16; z++) {
             for (int x = 0; x < 16; x++) {
                 int i = z << 4 | x;
                 final int fx = x, fz = z;
-                scan(s, i, new Column() {
+                Column column=new Column() {
                     public int id(int y) { return chunk.getBlockID(fx, y, fz); }
                     public int meta(int y) { return chunk.getBlockMetadata(fx, y, fz); }
-                }, top);
+                };
                 s.biome[i] = biomes != null && biomes.length == 256 ? biomes[i] : 0;
+                scanFull(s, i, column, top, vegetation);
             }
         }
-        return s;
+        vegetation.finish(s);return s;
     }
 
-    /**
-     * Samples raw generator output ({@code ChunkProviderGenerate.generateTerrain} +
-     * {@code replaceBlocksForBiome} layout: {@code x << 11 | z << 7 | y}, 128 high).
-     */
+    /** Sample the preset layers without constructing or populating a world chunk. */
+    public static LodSample sampleFlat(int cx,int cz,net.minecraft.src.FlatGeneratorInfo preset){
+        short[] blocks=new short[256];byte[] metas=new byte[256];int top=0;
+        for(Object entry:preset.getFlatLayers()){
+            net.minecraft.src.FlatLayerInfo layer=(net.minecraft.src.FlatLayerInfo)entry;
+            int end=Math.min(256,layer.getMinY()+layer.getLayerCount());
+            for(int y=Math.max(0,layer.getMinY());y<end;++y){blocks[y]=(short)layer.getFillBlock();metas[y]=(byte)layer.getFillBlockMeta();}
+            top=Math.max(top,end);
+        }
+        LodSample sample=new LodSample(cx,cz,LodSample.SOURCE_GENERATED);
+        Column column=new Column(){public int id(int y){return blocks[y]&65535;}public int meta(int y){return metas[y]&15;}};
+        for(int i=0;i<256;++i){scan(sample,i,column,top-1);sample.biome[i]=(byte)preset.getBiome();}
+        return sample;
+    }
+
+    /** Samples raw terrain output in {@code x << 11 | z << 7 | y} layout, 128 high. */
     public static LodSample sampleRaw(int cx, int cz, short[] blocks, byte[] metas, byte[] biomeIds, int source) {
         LodSample s = new LodSample(cx, cz, source);
         int height = blocks.length / 256;
@@ -181,7 +236,8 @@ public final class LodSampler {
     }
 
     /** Samples a chunk from its saved Anvil NBT ("Level" compound), without constructing a Chunk. */
-    public static LodSample sampleNBT(NBTTagCompound level, int cx, int cz, int source) {
+    static LodSample sampleNBT(NBTTagCompound level, int cx, int cz, int source, int flatBaseHeight) {
+        LodVegetation.Builder vegetation=new LodVegetation.Builder(flatBaseHeight);
         NBTTagList sections = level.getTagList("Sections");
         byte[][] blocks = new byte[16][];
         byte[][] add = new byte[16][];
@@ -206,7 +262,7 @@ public final class LodSampler {
             for (int x = 0; x < 16; x++) {
                 int i = z << 4 | x;
                 final int col = z << 4 | x;
-                scan(s, i, new Column() {
+                Column column=new Column() {
                     public int id(int y) {
                         byte[] b = blocks[y >> 4];
                         if (b == null || b.length != 4096)
@@ -222,11 +278,12 @@ public final class LodSampler {
                         byte[] d = data[y >> 4];
                         return d != null ? nibble(d, (y & 15) << 8 | col) : 0;
                     }
-                }, maxSection * 16 + 15);
+                };
                 s.biome[i] = biomes != null && biomes.length == 256 ? biomes[i] : 0;
+                scanFull(s, i, column, maxSection * 16 + 15, vegetation);
             }
         }
-        return s;
+        vegetation.finish(s);return s;
     }
 
     private static int nibble(byte[] arr, int idx) {

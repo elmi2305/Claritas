@@ -32,10 +32,11 @@ accessible field net/minecraft/src/ChunkProviderGenerate rand Ljava/util/Random;
 accessible field net/minecraft/src/EntityRenderer farPlaneDistance F
 accessible field net/minecraft/src/Minecraft currentServerData Lnet/minecraft/src/ServerData;
 accessible field net/minecraft/src/EntityRenderer lightmapColors [I
-accessible field net/minecraft/src/Minecraft debugFPS I
 accessible field net/minecraft/src/BiomeDecorator treesPerChunk I
 accessible field net/minecraft/src/ChunkCache chunkArray [[Lnet/minecraft/src/Chunk;
 accessible field net/minecraft/src/ChunkCache chunkX I
 accessible field net/minecraft/src/ChunkCache chunkZ I
 accessible field net/minecraft/src/BlockGrass iconGrassSideOverlay Lnet/minecraft/src/Icon;
 accessible field net/minecraft/src/BlockGrass iconSnowSide Lnet/minecraft/src/Icon;
+
+accessible method net/minecraft/src/SaveHandler getWorldDirectory ()Ljava/io/File;

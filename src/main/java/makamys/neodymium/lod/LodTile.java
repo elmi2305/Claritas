@@ -1,3 +1,6 @@
+/* Derived from BTW-Community/Neodymium feature/slop-od, commit 5aee3d831c0fd5f048fc7f10ee2be85942b58ea0.
+ * Copyright (C) makamys, Arminias and Neodymium contributors. SPDX-License-Identifier: LGPL-3.0-only
+ * Adapted for Claritas. See COPYING.LGPL and COPYING.GPL. */
 package makamys.neodymium.lod;
 
 import static makamys.neodymium.lod.LodMath.CELL_COUNT;
@@ -28,6 +31,7 @@ public final class LodTile {
     /** Ground below tree crowns (top face height and color); for other cells ground = height, color 0. */
     public final short[] ground = new short[CELL_COUNT];
     public final int[] groundColor = new int[CELL_COUNT];
+    public final long[] detached = new long[CELL_COUNT];
     public final byte[] flags = new byte[CELL_COUNT];
     /**
      * For provisional cells (KNOWN without CENTER): the grid stride of the sample they were copied from.
@@ -35,6 +39,8 @@ public final class LodTile {
      * disk count as coarsest).
      */
     public final byte[] provStride = new byte[CELL_COUNT];
+    /** Present only on exact, one-block tiles. Immutable and safe for mesher workers. */
+    public LodVegetation vegetation;
     public int known;
     /** Number of cells with exact (non-provisional) data. */
     public int exact;
@@ -58,6 +64,9 @@ public final class LodTile {
     public int gpuVertexCount;
     public int gpuBytes;
     public int meshMinY, meshMaxY;
+    public int[] gpuFaceCounts;
+    public float[] gpuBounds;
+    public long gpuLayoutRevision;
 
     public LodTile(int level, int tx, int tz) {
         this.level = level;
@@ -81,6 +90,7 @@ public final class LodTile {
 
     /** The uploaded mesh was built from mostly good data (exact, or derived from the parent tile). */
     public boolean meshGood;
+    public boolean meshComplete;
 
     /** Provisional stride of cells copied from an exact parent cell (as good as a stride-2 fill). */
     public static final byte STRIDE_FROM_PARENT = 2;

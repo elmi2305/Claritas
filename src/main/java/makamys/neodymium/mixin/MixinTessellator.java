@@ -48,14 +48,16 @@ public abstract class MixinTessellator implements NeodymiumTessellator {
     public abstract void reset();
     @Shadow
     private boolean isDrawing;
+    @Shadow private int rawBufferIndex;
 
     @Inject(method = "draw",
             at = @At(value = "HEAD"),
             cancellable = true,
             require = 1)
     private void preDraw(CallbackInfoReturnable<Integer> cir) {
-        if (nd$captureData()) {
-            cir.setReturnValue(0);
+        int bytes = rawBufferIndex * 4;
+        if (isDrawing && nd$captureData()) {
+            cir.setReturnValue(bytes);
         }
     }
 }

@@ -1,3 +1,10 @@
+/*
+ * Adapted from BTW-Community/Neodymium v0.4.1, commit
+ * 600e29a4d1877bec9ca02e9e23970bac42b1fcfc.
+ * Copyright (C) 2022 makamys and Neodymium contributors.
+ * SPDX-License-Identifier: LGPL-3.0-only
+ * Direct BTW base-source integration; see third_party/NEODYMIUM.md.
+ */
 package makamys.neodymium.renderer;
 
 import net.minecraft.src.ChunkCoordIntPair;

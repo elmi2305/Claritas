@@ -1,3 +1,10 @@
+/*
+ * Adapted from BTW-Community/Neodymium v0.4.1, commit
+ * 600e29a4d1877bec9ca02e9e23970bac42b1fcfc.
+ * Copyright (C) 2022 makamys and Neodymium contributors.
+ * SPDX-License-Identifier: LGPL-3.0-only
+ * Direct BTW base-source integration; see third_party/NEODYMIUM.md.
+ */
 package makamys.neodymium.renderer;
 
 import java.util.List;
@@ -14,30 +21,9 @@ public class NeoChunk {
 	boolean dirty;
 	NeoRegion region;
 	
-	ChunkMesh[] chunkMeshes = new ChunkMesh[32];
+	ChunkMesh[] chunkMeshes = new ChunkMesh[64];
 	
 	public boolean[] isSectionVisible = new boolean[16];
-	/**
-	 * All 8 neighbors have block data. Edge chunks have incomplete lighting (light can't propagate in from
-	 * missing neighbors); while LOD terrain is shown, they are left to the LOD instead.
-	 */
-	public boolean interior = true;
-	/** Sections built at least once since they were (re)positioned here. */
-	int builtSections;
-	/** Every section up to the top filled one is built: the real chunk is drawn completely, the LOD can hide. */
-	public boolean realComplete;
-
-	void updateRealComplete() {
-		net.minecraft.src.Chunk c = net.minecraft.src.Minecraft.getMinecraft().theWorld == null ? null
-				: net.minecraft.src.Minecraft.getMinecraft().theWorld.getChunkFromChunkCoords(x, z);
-		if (c == null || c.isEmpty()) {
-			realComplete = false;
-			return;
-		}
-		int top = Math.max(0, Math.min(15, c.getTopFilledSegment() >> 4));
-		int need = (2 << top) - 1;
-		realComplete = (builtSections & need) == need;
-	}
 	
 	NeoRenderer renderer = Neodymium.renderer;
 	
@@ -57,13 +43,13 @@ public class NeoChunk {
 	}
 	
 	public void putChunkMeshes(int cy, List<ChunkMesh> newChunkMeshes, boolean addOnly) {
-		for(int i = 0; i < 2; i++) {
+		for(int i = 0; i < 4; i++) {
 		    ChunkMesh newChunkMesh = newChunkMeshes.size() > i ? newChunkMeshes.get(i) : null;
 		    
 		    if(newChunkMesh != null || !addOnly) {
-    		    if(chunkMeshes[cy * 2 + i] != null) {
-    			    renderer.removeMesh(chunkMeshes[cy * 2 + i]);
-    			    chunkMeshes[cy * 2 + i].destroy();
+                if(chunkMeshes[cy * 4 + i] != null) {
+                    renderer.removeMesh(chunkMeshes[cy * 4 + i]);
+                    chunkMeshes[cy * 4 + i].destroy();
                     region.meshes--;
                     dirty = true;
     			}
@@ -71,7 +57,7 @@ public class NeoChunk {
     			    region.meshes++;
     			    dirty = true;
     			}
-    		    chunkMeshes[cy * 2 + i] = newChunkMesh;
+                chunkMeshes[cy * 4 + i] = newChunkMesh;
 		    }
 		}
 		if(dirty) {
@@ -90,13 +76,6 @@ public class NeoChunk {
 	
 	public void tick() {
         setLOD(2);
-        if (((x + z) & 31) == (Neodymium.renderer.frameCount() & 31) && hasChunkMeshes()) {
-            boolean now = makamys.neodymium.lod.LodManager.hasNeighborData(x, z);
-            if (now != interior) {
-                interior = now;
-                Neodymium.renderer.neoChunkChanged(this);
-            }
-        }
 	}
 	
    public void setLOD(int lod) {

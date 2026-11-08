@@ -4,7 +4,6 @@ import makamys.neodymium.Compat;
 import makamys.neodymium.ElementType;
 import makamys.neodymium.Neodymium;
 import makamys.neodymium.Phase;
-import makamys.neodymium.util.AutoTest;
 import net.minecraft.src.Minecraft;
 import net.minecraft.src.FontRenderer;
 import net.minecraft.src.Profiler;
@@ -14,6 +13,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
@@ -34,6 +35,13 @@ public class MinecraftMixin {
     @Shadow
     public String debugProfilerName;
 
+    // Wait for the old integrated world's save to close on in-game disconnect too.
+    @Redirect(method = "loadWorld(Lnet/minecraft/src/WorldClient;Ljava/lang/String;)V",
+            at = @At(value = "FIELD", target = "Lnet/minecraft/src/Minecraft;running:Z", opcode = Opcodes.GETFIELD))
+    private boolean claritas$waitForWorldSave(Minecraft minecraft) {
+        return false;
+    }
+
     @Inject(method = "loadWorld(Lnet/minecraft/src/WorldClient;Ljava/lang/String;)V", at = @At("HEAD"))
     private void loadWorldMixin(WorldClient par1WorldClient, String par2Str, CallbackInfo ci) {
         if (par1WorldClient == null) {
@@ -53,16 +61,9 @@ public class MinecraftMixin {
         Neodymium.instance.onClientTick();
     }
 
-    @Inject(method = "runTick", at = @At("TAIL"))
-    private void runTickAutoTestMixin(CallbackInfo ci) {
-        if (AutoTest.ENABLED)
-            AutoTest.onTick((Minecraft) (Object) this);
-    }
 
     @Inject(method = "runGameLoop", at = @At(value = "INVOKE", target = "Lnet/minecraft/src/EntityRenderer;updateCameraAndRender(F)V"))
     private void runGameLoopMixin(CallbackInfo ci) {
-        if (AutoTest.ENABLED)
-            AutoTest.onFrame();
         Neodymium.instance.onRenderTick(Phase.START);
     }
 

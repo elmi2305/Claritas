@@ -1,9 +1,19 @@
+/*
+ * Adapted from BTW-Community/Neodymium v0.4.1, commit
+ * 600e29a4d1877bec9ca02e9e23970bac42b1fcfc.
+ * Copyright (C) 2022 makamys and Neodymium contributors.
+ * SPDX-License-Identifier: LGPL-3.0-only
+ * Direct BTW base-source integration; see third_party/NEODYMIUM.md.
+ */
 package makamys.neodymium.renderer;
 
 import makamys.neodymium.Neodymium;
 import makamys.neodymium.renderer.Mesh.GPUStatus;
 import makamys.neodymium.util.GuiHelper;
 import org.lwjgl.BufferUtils;
+import org.lwjgl.opengl.ARBMultiDrawIndirect;
+import org.lwjgl.opengl.GLContext;
+import org.lwjgl.opengl.GL40;
 
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
@@ -23,6 +33,8 @@ public class GPUMemoryManager {
     private static final long MEGABYTE = 1024 * 1024L;
     private static final long[] BUFFER_SIZE_BYTES = {
             bufferSizePass0 * MEGABYTE,
+            bufferSizePass1 * MEGABYTE,
+            bufferSizePass1 * MEGABYTE,
             bufferSizePass1 * MEGABYTE
     };
 
@@ -35,7 +47,14 @@ public class GPUMemoryManager {
 
     private final List<Mesh> sentMeshes = new ArrayList<>();
 
-    private final long bufferSizeBytes;
+    private long bufferSizeBytes;
+    private final long maxBufferSizeBytes;
+    public final boolean shortPositions;
+    public final int vertexStride;
+    public long resizes,trims;
+    private long lastMutation,lastTrimCheck;
+    public long allocatedVertexBytes() {return bufferSizeBytes;}
+    public long liveVertexBytes() {long n=0;for(Mesh mesh:sentMeshes)n+=mesh.bufferSize();return n;}
 
     public final int managerIndex;
     public final int pass;
@@ -45,18 +64,101 @@ public class GPUMemoryManager {
     private int indexSize;
 
     private int nextMesh = 0;
+    private boolean compactionNeeded;
 
     private long usedVRAM = 0;
     private long lastUsedVRAMUpdate = 0;
 
     public int VAO = GL_ZERO;
+    public int fixedVAO = GL_ZERO;
     public int VBO = GL_ZERO;
 
     public IntBuffer piFirst = null;
     public IntBuffer piCount = null;
+    private int indirectBuffer;
+    private IntBuffer indirectCommands;
+    private int quadIndices,quadCapacity;
+    private int quadIndexType=GL_UNSIGNED_SHORT;
+    public boolean usesWideQuadIndices() {return verticesPerPolygon==4&&quadIndexType==GL_UNSIGNED_INT;}
+    private final boolean supportsIndirect = GLContext.getCapabilities().OpenGL43 || GLContext.getCapabilities().GL_ARB_multi_draw_indirect;
+    public boolean usesIndirect() { return makamys.neodymium.config.Config.indirect && supportsIndirect; }
 
-    public GPUMemoryManager(int managerIndex, int pass, int drawMode, int verticesPerPolygon) throws Exception {
-        this.bufferSizeBytes = BUFFER_SIZE_BYTES[pass];
+    /** GPU command submission avoids the driver's CPU loop over thousands of
+     * small normal ranges. Orphan commands so previous frames can finish reading. */
+    public void prepareDrawCommands() {
+        boolean indexed=verticesPerPolygon==4;
+        if(indexed) {
+            int max=1;for(int i=0;i<piCount.limit();++i)max=Math.max(max,piCount.get(i)/4);
+            ensureQuadIndices(max);
+        }
+        if (!usesIndirect()) return;
+        int words=indexed?5:4,ints=piCount.limit()*words;
+        if (indirectCommands == null || indirectCommands.capacity() < ints)
+            indirectCommands = BufferUtils.createIntBuffer(Math.max(1024, Integer.highestOneBit(Math.max(1, ints - 1)) << 1));
+        indirectCommands.clear();
+        for (int i = 0; i < piCount.limit(); ++i) {
+            if(indexed)indirectCommands.put(piCount.get(i)/4*6).put(1).put(0).put(piFirst.get(i)).put(0);
+            else indirectCommands.put(piCount.get(i)).put(1).put(piFirst.get(i)).put(0);
+        }
+        indirectCommands.flip();
+        if (indirectBuffer == 0) indirectBuffer = glGenBuffers();
+        glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, indirectBuffer);
+        glBufferData(GL40.GL_DRAW_INDIRECT_BUFFER, indirectCommands, GL_STREAM_DRAW);
+        glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, 0);
+    }
+    private void ensureQuadIndices(int quads) {
+        if(quadCapacity>=quads)return;
+        quadCapacity=Math.max(256,Integer.highestOneBit(Math.max(1,quads-1))<<1);
+        boolean wide=quadCapacity>16384;
+        quadIndexType=wide?GL_UNSIGNED_INT:GL_UNSIGNED_SHORT;
+        ByteBuffer indices=BufferUtils.createByteBuffer(quadCapacity*6*(wide?4:2));
+        int[] corners={0,1,2,3,0,2};
+        for(int i=0;i<quadCapacity;++i) {
+            for(int corner:corners) {
+                int vertex=i*4+corner;
+                if(wide)indices.putInt(vertex);else indices.putShort((short)vertex);
+            }
+        }
+        indices.flip();if(quadIndices==0)quadIndices=glGenBuffers();
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,quadIndices);glBufferData(GL_ELEMENT_ARRAY_BUFFER,indices,GL_STATIC_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,0);
+    }
+    /** Join only consecutive opaque ranges in the same region/transform, preserving primitive order.
+     * Cap at 16-bit local quad indices; never widen indices merely to batch draws. */
+    public int coalesceRange(int first) {
+        if(!makamys.neodymium.config.Config.lodEnabled || !makamys.neodymium.config.Config.lodOptimize || pass!=0 || verticesPerPolygon!=4)return 0;
+        int end=piFirst.position(),write=first;
+        for(int read=first;read<end;++read){
+            int start=piFirst.get(read),count=piCount.get(read);
+            if(write>first && piFirst.get(write-1)+piCount.get(write-1)==start && piCount.get(write-1)+count<=65536){
+                piCount.put(write-1,piCount.get(write-1)+count);
+            }else{piFirst.put(write,start);piCount.put(write,count);++write;}
+        }
+        piFirst.position(write);piCount.position(write);return end-write;
+    }
+    public void bindDrawCommands() {
+        if(verticesPerPolygon==4)glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,quadIndices);
+        if(usesIndirect())glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER,indirectBuffer);
+    }
+    public void drawRange(int first, int limit) {
+        if(verticesPerPolygon==4) {
+            if(usesIndirect())ARBMultiDrawIndirect.glMultiDrawElementsIndirect(drawMode,quadIndexType,first*20L,limit-first,0);
+            else for(int i=first;i<limit;++i)org.lwjgl.opengl.GL32.glDrawElementsBaseVertex(drawMode,piCount.get(i)/4*6,quadIndexType,0L,piFirst.get(i));
+        }
+        else if (usesIndirect()) ARBMultiDrawIndirect.glMultiDrawArraysIndirect(drawMode, first * 16L, limit - first, 0);
+        else org.lwjgl.opengl.GL14.glMultiDrawArrays(drawMode, piFirst, piCount);
+    }
+    public void unbindDrawCommands() {
+        if(verticesPerPolygon==4)glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,0);
+        if(usesIndirect())glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER,0);
+    }
+
+    public GPUMemoryManager(int managerIndex, int pass, int drawMode, int verticesPerPolygon,boolean shortPositions) throws Exception {
+        this.maxBufferSizeBytes=BUFFER_SIZE_BYTES[pass];
+        this.bufferSizeBytes=makamys.neodymium.config.Config.lodEnabled && makamys.neodymium.config.Config.lodOptimize
+                ?Math.min(maxBufferSizeBytes,32*MEGABYTE):maxBufferSizeBytes;
+        this.shortPositions=shortPositions;
+        this.vertexStride=shortPositions?24:Neodymium.renderer.getStride();
 
         this.managerIndex = managerIndex;
         this.pass = pass;
@@ -79,10 +181,10 @@ public class GPUMemoryManager {
     }
 
     public boolean uploadMesh(Mesh mesh) {
-        if(mesh == null || mesh.buffer == null || mesh.verticesPerPolygon != verticesPerPolygon)
+        if(mesh == null || mesh.buffer == null || mesh.verticesPerPolygon != verticesPerPolygon || mesh.shortPositions!=shortPositions)
             return false;
 
-        if(end() + mesh.bufferSize() >= bufferSizeBytes)
+        if(end() + mesh.bufferSize() >= bufferSizeBytes && !growFor(end()+mesh.bufferSize()))
             return false;
 
         var size = mesh.bufferSize();
@@ -125,6 +227,8 @@ public class GPUMemoryManager {
 
         mesh.gpuStatus = GPUStatus.SENT;
         mesh.attachedManager = this;
+        lastMutation=System.currentTimeMillis();
+        if(makamys.neodymium.config.Config.optimize&&mesh instanceof ChunkMesh)((ChunkMesh)mesh).discardStagingBuffer();
         return true;
     }
 
@@ -133,6 +237,8 @@ public class GPUMemoryManager {
             return;
         mesh.gpuStatus = GPUStatus.PENDING_DELETE;
         mesh.attachedManager = null;
+        compactionNeeded=true;
+        lastMutation=System.currentTimeMillis();
     }
 
     public void growIndexBuffers() {
@@ -145,6 +251,7 @@ public class GPUMemoryManager {
     }
 
     public void runGC(boolean full) {
+        if(makamys.neodymium.config.Config.optimize&&!compactionNeeded&&!full)return;
         var moved = 0;
         var timesReachedEnd = 0;
         var checksLeft = sentMeshes.size();
@@ -171,6 +278,7 @@ public class GPUMemoryManager {
                     nextMesh--;
             }
         }
+        if(checksLeft<=0 && moved==0)compactionNeeded=false;
     }
 
     public List<String> debugText() {
@@ -199,7 +307,7 @@ public class GPUMemoryManager {
             int o2 = (int)((mesh.offset + mesh.bufferSize()) / 10000);
             if(o / rowLength == o2 / rowLength) {
                 if(mesh.gpuStatus != Mesh.GPUStatus.PENDING_DELETE) {
-                    GuiHelper.drawRectangle(o % rowLength, o / rowLength + yOff, mesh.buffer.limit() / scale + 1, 1, meshI == nextMesh ? 0x00FF00 : 0xFFFFFF);
+                    GuiHelper.drawRectangle(o % rowLength, o / rowLength + yOff, mesh.bufferSize() / scale + 1, 1, meshI == nextMesh ? 0x00FF00 : 0xFFFFFF);
                 }
             } else {
                 for(int i = o; i < o2; i++) {
@@ -219,12 +327,7 @@ public class GPUMemoryManager {
 
     public void destroy() {
         destroyCopyBuffer();
-
-        if (Neodymium.renderer != null) {
-            NeoRenderer.submitTask(this::destroyImpl, 60);
-        } else {
-            destroyImpl();
-        }
+        destroyImpl();
     }
 
     private void uploadMeshToVBO(Mesh mesh, long offset) {
@@ -232,7 +335,7 @@ public class GPUMemoryManager {
         if (mesh.bufferSize() > 0)
             copyBytesToVBO(offset, mesh.buffer);
 
-        mesh.iFirst = (int) (offset / Neodymium.renderer.getStride());
+        mesh.iFirst = (int) (offset / vertexStride);
         mesh.iCount = mesh.polygonCount * verticesPerPolygon;
         mesh.offset = offset;
     }
@@ -253,8 +356,9 @@ public class GPUMemoryManager {
 
     private void moveMeshInVBO(Mesh mesh, long newOffset) {
         moveBytesInVBO(mesh.offset, newOffset, mesh.bufferSize());
-        mesh.iFirst = (int) (newOffset / Neodymium.renderer.getStride());
+        mesh.iFirst = (int) (newOffset / vertexStride);
         mesh.offset = newOffset;
+        Neodymium.renderer.invalidateCommands();
     }
 
     private void copyBytesToVBO(long offset, ByteBuffer bytes) {
@@ -297,6 +401,9 @@ public class GPUMemoryManager {
     }
 
     private void destroyImpl() {
+        if(quadIndices!=0) {glDeleteBuffers(quadIndices);quadIndices=0;quadCapacity=0;}
+        if (fixedVAO != GL_ZERO) { glDeleteVertexArrays(fixedVAO); fixedVAO = GL_ZERO; }
+        if (indirectBuffer != 0) { glDeleteBuffers(indirectBuffer); indirectBuffer = 0; }
         if (VAO != GL_ZERO) {
             glDeleteVertexArrays(VAO);
             VAO = GL_ZERO;
@@ -307,6 +414,32 @@ public class GPUMemoryManager {
         }
     }
 
+    private boolean growFor(long needed){
+        if(!(makamys.neodymium.config.Config.lodEnabled && makamys.neodymium.config.Config.lodOptimize) || needed>=maxBufferSizeBytes)return false;
+        long quantum=16*MEGABYTE;
+        long target=Math.min(maxBufferSizeBytes,((needed+Math.max(8*MEGABYTE,needed/4)+quantum-1)/quantum)*quantum);
+        if(resizeVbo(target)){++resizes;return true;}return false;
+    }
+    /** Reclaim unused format capacity after travel without churning active buffers. */
+    public void trimIdle(long now){
+        if(!(makamys.neodymium.config.Config.lodEnabled && makamys.neodymium.config.Config.lodOptimize)
+                || now-lastMutation<2000 || now-lastTrimCheck<3000)return;
+        lastTrimCheck=now;
+        long quantum=16*MEGABYTE,liveEnd=end();
+        long target=Math.max(32*MEGABYTE,((liveEnd+liveEnd/4+quantum-1)/quantum)*quantum);
+        if(target<=bufferSizeBytes*3/4 && resizeVbo(target))++trims;
+    }
+    private boolean resizeVbo(long target){
+        try{
+            int next=createVBO(target);
+            glBindBuffer(GL_COPY_READ_BUFFER,VBO);glBindBuffer(GL_COPY_WRITE_BUFFER,next);
+            glCopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,0,0,end());
+            glBindBuffer(GL_COPY_READ_BUFFER,0);glBindBuffer(GL_COPY_WRITE_BUFFER,0);
+            glDeleteBuffers(VBO);VBO=next;bufferSizeBytes=target;
+            Neodymium.renderer.bindMemoryManager(this);
+            return true;
+        }catch(Exception e){System.err.println("[Neodymium] Native buffer resize failed: "+e.getMessage());return false;}
+    }
     private static int createVBO(long sizeBytes) throws Exception {
         flushGLError();
 
@@ -315,7 +448,9 @@ public class GPUMemoryManager {
             throw new Exception("Failed to create new VBO");
 
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        glBufferData(GL_ARRAY_BUFFER, sizeBytes, GL_DYNAMIC_DRAW);
+        // AMD's dynamic allocation can reside in shared system memory. Static
+        // describes repeated GPU reads; subrange updates/copies remain legal.
+        glBufferData(GL_ARRAY_BUFFER, sizeBytes, GL_STATIC_DRAW);
         glBindBuffer(GL_ARRAY_BUFFER, GL_ZERO);
 
         if (checkGLError()) {
@@ -342,8 +477,11 @@ public class GPUMemoryManager {
     }
 
     private static IntBuffer refreshIntBuffer(IntBuffer oldBuf, IntBuffer newBuf) {
+        // Preserve the already-written draw commands during a capacity increase.
         if (oldBuf != null) {
-            newBuf.position(oldBuf.position());
+            int position = oldBuf.position();
+            oldBuf.position(0).limit(position);
+            newBuf.put(oldBuf);
         }
         return newBuf;
     }

@@ -1,3 +1,10 @@
+/*
+ * Adapted from BTW-Community/Neodymium v0.4.1, commit
+ * 600e29a4d1877bec9ca02e9e23970bac42b1fcfc.
+ * Copyright (C) 2022 makamys and Neodymium contributors.
+ * SPDX-License-Identifier: LGPL-3.0-only
+ * Direct BTW base-source integration; see third_party/NEODYMIUM.md.
+ */
 package makamys.neodymium.renderer;
 import makamys.neodymium.Neodymium;
 import makamys.neodymium.util.Util;
@@ -20,6 +27,34 @@ public final class MeshPolygon {
     }
 
     private static final ThreadLocal<Vectors> VECTORS = ThreadLocal.withInitial(Vectors::new);
+
+    /** Keep four unique corners. A shared element pattern emits exactly the
+     * upstream triangles (0,1,2) and (3,0,2), including their UV/AO diagonal. */
+    public static boolean processQuad(int[] tess,int offset,int[] polygons,int target,
+                                      float x,float y,float z,boolean inputQuad,ChunkMesh.Flags flags) {
+        int in=Neodymium.util.vertexSizeInTessellator(),out=Neodymium.util.vertexSizeInPolygonBuffer();
+        boolean collapsed=true;
+        for(int i=0;i<4;++i) {
+            int source=offset+(i==3&&!inputQuad?2:i)*in;
+            Neodymium.util.polygonize(tess,source,polygons,target+i*out,x,y,z,flags);
+            if(i>0)for(int axis=0;axis<3;++axis)collapsed&=polygons[target+axis]==polygons[target+i*out+axis];
+        }
+        if(collapsed)return true;
+        PolygonNormal normal=triangleNormal(polygons,target,target+out,target+out*2);
+        if(inputQuad&&normal!=triangleNormal(polygons,target+out*3,target,target+out*2))normal=PolygonNormal.NONE;
+        // Nonplanar/mixed-normal quads stay in the conservative unaligned bucket.
+        polygons[target+out*4]=normal.ordinal();return false;
+    }
+    private static PolygonNormal triangleNormal(int[] data,int a,int b,int c) {
+        Vectors v=VECTORS.get();
+        v.A.set(Float.intBitsToFloat(data[b])-Float.intBitsToFloat(data[a]),
+                Float.intBitsToFloat(data[b+1])-Float.intBitsToFloat(data[a+1]),
+                Float.intBitsToFloat(data[b+2])-Float.intBitsToFloat(data[a+2]));
+        v.B.set(Float.intBitsToFloat(data[c])-Float.intBitsToFloat(data[a]),
+                Float.intBitsToFloat(data[c+1])-Float.intBitsToFloat(data[a+1]),
+                Float.intBitsToFloat(data[c+2])-Float.intBitsToFloat(data[a+2]));
+        Vector3f.cross(v.A,v.B,v.C);return PolygonNormal.fromVector(v.C);
+    }
 
     public static boolean processPolygon(int[] tessBuffer, int tessOffset, int[] polygonBuffer, int polygonOffset, float offsetX, float offsetY, float offsetZ, boolean triangulate, ChunkMesh.Flags flags) {
         var util = Neodymium.util;

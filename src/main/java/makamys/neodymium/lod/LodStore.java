@@ -1,3 +1,6 @@
+/* Derived from BTW-Community/Neodymium feature/slop-od, commit 5aee3d831c0fd5f048fc7f10ee2be85942b58ea0.
+ * Copyright (C) makamys, Arminias and Neodymium contributors. SPDX-License-Identifier: LGPL-3.0-only
+ * Adapted for Claritas. See COPYING.LGPL and COPYING.GPL. */
 package makamys.neodymium.lod;
 
 import java.util.ArrayList;
@@ -35,6 +38,7 @@ public final class LodStore {
     public final HashMap<Long, Region> regions = new HashMap<>();
     /** Called when a region is created and needs to be loaded from disk (or marked loaded). */
     private final Consumer<Region> regionLoader;
+    private final boolean flatFallback;
 
     // Scratch for sample pyramids (levels 0..4)
     private final short[][] pyrH = new short[5][];
@@ -44,11 +48,13 @@ public final class LodStore {
     private final short[][] pyrS = new short[5][];
     private final short[][] pyrG = new short[5][];
     private final int[][] pyrGC = new int[5][];
+    private final long[][] pyrDetached = new long[5][];
     /** Trunk flags per pyramid cell (levels 0 and 1). */
     private final byte[][] pyrK = new byte[5][];
 
-    public LodStore(Consumer<Region> regionLoader) {
+    public LodStore(Consumer<Region> regionLoader, boolean flatFallback) {
         this.regionLoader = regionLoader;
+        this.flatFallback = flatFallback;
         for (int l = 0; l <= 4; l++) {
             int n = 16 >> l;
             pyrH[l] = new short[n * n];
@@ -58,6 +64,7 @@ public final class LodStore {
             pyrS[l] = new short[n * n];
             pyrG[l] = new short[n * n];
             pyrGC[l] = new int[n * n];
+            pyrDetached[l] = new long[n * n];
             pyrK[l] = new byte[n * n];
         }
     }
@@ -101,6 +108,7 @@ public final class LodStore {
                     continue;
                 t.setCell(ci, p.height[pi], p.color[pi], p.aux[pi], p.topState[pi], p.sideState[pi], LodTile.KNOWN);
                 t.setGround(ci, p.ground[pi], p.groundColor[pi]);
+                t.detached[ci] = p.detached[pi];
                 // As good as the parent cell: an exact parent cell is about a stride-2 fill here; a smeared
                 // parent value (stride s up there) is a stride-2s one, so finer fills still replace it.
                 int ps = p.provStride[pi];
@@ -141,10 +149,15 @@ public final class LodStore {
         buildPyramid(s, colors, aux, top, side, ground, groundColor);
         int cx = s.chunkX, cz = s.chunkZ;
         int h4 = pyrH[4][0], c4 = pyrC[4][0];
-        for (int level = Math.max(0, minLevel); level <= MAX_LEVEL; level++) {
+        boolean hasSurface = h4 > 0 || pyrDetached[4][0] != 0;
+        int maxLevel = flatFallback ? FlatLodProfile.MAX_DETAIL_LEVEL : MAX_LEVEL;
+        for (int level = Math.max(0, minLevel); level <= maxLevel; level++) {
             int tx = cx >> level, tz = cz >> level;
             LodTile t = getOrCreate(level, tx, tz, now);
             int changedCells = 0, edgeCells = 0;
+            if(level==0 && s.vegetation!=null && !s.vegetation.same(t.vegetation)){
+                t.vegetation=s.vegetation;++changedCells;++edgeCells;
+            }
             if (level <= 4) {
                 int n = 16 >> level;            // cells per chunk side
                 int chunks = 1 << level;        // chunks per tile side
@@ -153,8 +166,8 @@ public final class LodStore {
                 int[] pc = pyrC[level];
                 for (int j = 0; j < n; j++) {
                     for (int i = 0; i < n; i++) {
-                        int h = ph[j * n + i];
-                        if (h <= 0)
+                        int k = j * n + i;
+                        if (ph[k] <= 0 && pyrDetached[level][k] == 0 && s.vegetation == null && !flatFallback)
                             continue;
                         int ci = (b * n + j) * CELLS + (a * n + i);
                         if (writeExact(t, ci, level, j * n + i)) {
@@ -164,7 +177,7 @@ public final class LodStore {
                     }
                 }
                 int stride = strideOf(a, b, chunks);
-                if (h4 > 0 && stride > 1) {
+                if (!flatFallback && h4 > 0 && stride > 1) {
                     for (int bb = b; bb < Math.min(chunks, b + stride); bb++) {
                         for (int aa = a; aa < Math.min(chunks, a + stride); aa++) {
                             if (aa == a && bb == b)
@@ -172,7 +185,7 @@ public final class LodStore {
                             for (int j = 0; j < n; j++) {
                                 for (int i = 0; i < n; i++) {
                                     int ci = (bb * n + j) * CELLS + (aa * n + i);
-                                    if (writeProvisional(t, ci, 4, 0, stride)) {
+                                    if (writeProvisional(t, ci, 4, 0, stride, 0)) {
                                         changedCells++;
                                         if (isEdge(ci)) edgeCells++;
                                     }
@@ -182,7 +195,7 @@ public final class LodStore {
                     }
                 }
             } else {
-                if (h4 <= 0)
+                if (!hasSurface)
                     continue;
                 int sub = level - 4;
                 int cj = (cz >> sub) & 15, cI = (cx >> sub) & 15;
@@ -199,13 +212,13 @@ public final class LodStore {
                     for (int j = cj; j < Math.min(CELLS, cj + stride); j++) {
                         for (int i = cI; i < Math.min(CELLS, cI + stride); i++) {
                             int k = j * CELLS + i;
-                            if (k != ci && writeProvisional(t, k, 4, 0, stride)) {
+                            if (k != ci && h4 > 0 && writeProvisional(t, k, 4, 0, stride, 0)) {
                                 changedCells++;
                                 if (isEdge(k)) edgeCells++;
                             }
                         }
                     }
-                } else if (writeProvisional(t, ci, 4, 0, 1)) {
+                } else if (writeProvisional(t, ci, 4, 0, 1, pyrDetached[4][0])) {
                     changedCells++;
                     if (isEdge(ci)) edgeCells++;
                 }
@@ -232,15 +245,17 @@ public final class LodStore {
         int h = pyrH[pl][k], c = pyrC[pl][k], a = pyrA[pl][k];
         if (t.flags[ci] == f && t.height[ci] == h && t.color[ci] == c && t.aux[ci] == a
                 && t.topState[ci] == pyrT[pl][k] && t.sideState[ci] == pyrS[pl][k]
-                && t.ground[ci] == pyrG[pl][k] && t.groundColor[ci] == pyrGC[pl][k])
+                && t.ground[ci] == pyrG[pl][k] && t.groundColor[ci] == pyrGC[pl][k]
+                && t.detached[ci] == pyrDetached[pl][k])
             return false;
         t.setCell(ci, h, c, a, pyrT[pl][k], pyrS[pl][k], f);
         t.setGround(ci, pyrG[pl][k], pyrGC[pl][k]);
+        t.detached[ci] = pyrDetached[pl][k];
         t.provStride[ci] = 0;
         return true;
     }
 
-    private boolean writeProvisional(LodTile t, int ci, int pl, int k, int stride) {
+    private boolean writeProvisional(LodTile t, int ci, int pl, int k, int stride, long detached) {
         byte f = t.flags[ci];
         if ((f & LodTile.CENTER) != 0)
             return false;
@@ -251,6 +266,7 @@ public final class LodStore {
         }
         t.setCell(ci, pyrH[pl][k], pyrC[pl][k], pyrA[pl][k], pyrT[pl][k], pyrS[pl][k], LodTile.KNOWN);
         t.setGround(ci, pyrG[pl][k], pyrGC[pl][k]);
+        t.detached[ci] = detached;
         t.provStride[ci] = (byte) Math.min(126, stride);
         return true;
     }
@@ -280,6 +296,10 @@ public final class LodStore {
         bump(L, t.tx + 1, t.tz);
         bump(L, t.tx, t.tz - 1);
         bump(L, t.tx, t.tz + 1);
+        if(L>=4){ // coarse relief filtering also reads diagonally across tile corners
+            bump(L,t.tx-1,t.tz-1);bump(L,t.tx+1,t.tz-1);
+            bump(L,t.tx-1,t.tz+1);bump(L,t.tx+1,t.tz+1);
+        }
         if (L < MAX_LEVEL) {
             bump(L + 1, (t.tx - 1) >> 1, t.tz >> 1);
             bump(L + 1, (t.tx + 1) >> 1, t.tz >> 1);
@@ -301,12 +321,12 @@ public final class LodStore {
      * Height of the terrain at cell (gx, gz) of the global cell grid of the given level, using the best
      * data available: the same level, a coarser level, or the lowest of the finer cells. -1 if unknown.
      */
-    public int heightAt(int level, int gx, int gz) {
+    public float heightAt(int level, int gx, int gz) {
         LodTile t = tiles.get(tileKey(level, gx >> 4, gz >> 4));
         if (t != null) {
             int ci = (gz & 15) * CELLS + (gx & 15);
             if ((t.flags[ci] & LodTile.KNOWN) != 0)
-                return t.height[ci];
+                return t.height[ci]+LodColors.surfaceOffset(t.topState[ci]&0xFFFF);
         }
         for (int up = 1; up <= 3 && level + up <= MAX_LEVEL; up++) {
             int cx = gx >> up, cz = gz >> up;
@@ -314,22 +334,22 @@ public final class LodStore {
             if (c != null) {
                 int ci = (cz & 15) * CELLS + (cx & 15);
                 if ((c.flags[ci] & LodTile.KNOWN) != 0)
-                    return c.height[ci];
+                    return c.height[ci]+LodColors.surfaceOffset(c.topState[ci]&0xFFFF);
             }
         }
         if (level > 0) {
             int fx = gx * 2, fz = gz * 2;
             LodTile f = tiles.get(tileKey(level - 1, fx >> 4, fz >> 4));
             if (f != null) {
-                int min = Integer.MAX_VALUE;
+                float min = Float.MAX_VALUE;
                 for (int b = 0; b < 2; b++) {
                     for (int a = 0; a < 2; a++) {
                         int ci = ((fz + b) & 15) * CELLS + ((fx + a) & 15);
                         if ((f.flags[ci] & LodTile.KNOWN) != 0)
-                            min = Math.min(min, f.height[ci]);
+                            min = Math.min(min, f.height[ci]+LodColors.surfaceOffset(f.topState[ci]&0xFFFF));
                     }
                 }
-                if (min != Integer.MAX_VALUE)
+                if (min != Float.MAX_VALUE)
                     return min;
             }
         }
@@ -350,6 +370,7 @@ public final class LodStore {
         for (int i = 0; i < 256; i++) {
             pyrG[0][i] = ground[i];
             pyrGC[0][i] = groundColor[i] != 0 ? quantize(groundColor[i]) : 0;
+            pyrDetached[0][i] = s.detached[i];
             pyrH[0][i] = s.height[i];
             pyrC[0][i] = quantize(colors[i]);
             pyrA[0][i] = quantize(aux[i]);
@@ -382,33 +403,28 @@ public final class LodStore {
             int[] pc = pyrC[l - 1], c = pyrC[l], pa = pyrA[l - 1], a = pyrA[l];
             for (int j = 0; j < n; j++) {
                 for (int i = 0; i < n; i++) {
-                    int max = 0, sum = 0, cnt = 0, best = -1;
+                    int cnt = 0, detachedCount = 0, best;
                     int[] hs = scratchH, ks = scratchK;
-                    int r = 0, g = 0, b = 0, ar = 0, ag = 0, ab = 0;
                     for (int dj = 0; dj < 2; dj++) {
                         for (int di = 0; di < 2; di++) {
                             int k = (j * 2 + dj) * pn + (i * 2 + di);
+                            long detached = pyrDetached[l - 1][k];
+                            if (detached != 0) {
+                                detachedHeights[detachedCount] = DetachedSurface.top(detached);
+                                detachedChildren[detachedCount++] = detached;
+                            }
                             int hv = ph[k];
                             if (hv <= 0)
                                 continue;
-                            if (hv > max) {
-                                max = hv;
-                                best = k;
-                            }
                             hs[cnt] = hv;
                             ks[cnt] = k;
-                            sum += hv;
                             cnt++;
-                            int cv = pc[k], av = pa[k];
-                            r += (cv >> 16) & 255;
-                            g += (cv >> 8) & 255;
-                            b += cv & 255;
-                            ar += (av >> 16) & 255;
-                            ag += (av >> 8) & 255;
-                            ab += av & 255;
                         }
                     }
                     int k = j * n + i;
+                    // Keep the top and underside from the same representative column.
+                    pyrDetached[l][k] = detachedCount == 0 ? 0
+                            : detachedChildren[upperMedian(detachedHeights, detachedCount)];
                     if (cnt == 0) {
                         h[k] = 0;
                         c[k] = 0;
@@ -423,12 +439,18 @@ public final class LodStore {
                         int sel = upperMedian(hs, cnt);
                         h[k] = (short) hs[sel];
                         best = ks[sel];
-                        c[k] = quantize(0xFF000000 | (r / cnt) << 16 | (g / cnt) << 8 | (b / cnt));
-                        a[k] = quantize(0xFF000000 | (ar / cnt) << 16 | (ag / cnt) << 8 | (ab / cnt));
                         // Block types: the most common among the children (ties: the selected one), so
                         // e.g. the log tip of a conifer doesn't make a whole coarse cell look like wood.
                         pyrT[l][k] = commonState(pyrT[l - 1], ks, cnt, best);
                         pyrS[l][k] = commonState(pyrS[l - 1], ks, cnt, best);
+                        // Snow/ice/land must not tint a neighboring water cell (or vice versa).
+                        // Average appearance only from the material that this cell represents.
+                        c[k]=averageMaterial(pc,pyrT[l-1],ks,cnt,pyrT[l][k]);
+                        // Water's side state carries its floor material. Average only
+                        // that material so sand doesn't turn into a muddy dirt mixture.
+                        a[k]=LodColors.isWaterState(pyrT[l][k]&65535)
+                                ?averageMaterial(pa,pyrS[l-1],ks,cnt,pyrS[l][k])
+                                :averageMaterial(pa,pyrT[l-1],ks,cnt,pyrT[l][k]);
                         reduceGround(l, i, j, n, pn, h[k]);
                     }
                 }
@@ -437,6 +459,17 @@ public final class LodStore {
     }
 
     private final int[] scratchH = new int[4], scratchK = new int[4];
+    private final int[] detachedHeights = new int[4];
+    private final long[] detachedChildren = new long[4];
+
+    private static int averageMaterial(int[] colors,short[] states,int[] indices,int count,short state) {
+        int r=0,g=0,b=0,a=0,n=0;
+        for(int i=0;i<count;++i) {
+            int k=indices[i];if(states[k]!=state)continue;
+            int c=colors[k];r+=c>>16&255;g+=c>>8&255;b+=c&255;a+=c>>>24;++n;
+        }
+        return n==0?0:quantize((a/n)<<24|(r/n)<<16|(g/n)<<8|b/n);
+    }
     private final int[] scratchG = new int[4], scratchGK = new int[4];
 
     /** Ground of a reduced cell: upper median of the children's ground, color from that child. */
@@ -508,7 +541,7 @@ public final class LodStore {
         int r = Math.min(252, ((argb >> 16 & 255) + 2) & ~3);
         int g = Math.min(252, ((argb >> 8 & 255) + 2) & ~3);
         int b = Math.min(252, ((argb & 255) + 2) & ~3);
-        return 0xFF000000 | r << 16 | g << 8 | b;
+        return (argb&0xFF000000) | r << 16 | g << 8 | b;
     }
 
     /**
@@ -526,6 +559,7 @@ public final class LodStore {
                 t.lastUsedMs = now;
             }
             boolean changed = false;
+            if(t.level==0 && t.vegetation==null && d.vegetation!=null){t.vegetation=d.vegetation;changed=true;}
             for (int i = 0; i < CELL_COUNT; i++) {
                 byte df = d.flags[i];
                 if ((df & LodTile.KNOWN) == 0)
@@ -535,6 +569,7 @@ public final class LodStore {
                 if (take) {
                     t.setCell(i, d.height[i], d.color[i], d.aux[i], d.topState[i], d.sideState[i], df);
                     t.setGround(i, d.ground[i], d.groundColor[i]);
+                    t.detached[i] = d.detached[i];
                     t.provStride[i] = 0;
                     changed = true;
                 }

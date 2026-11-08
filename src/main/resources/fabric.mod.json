@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "id": "neodymium",
+  "id": "claritas",
   "version": "${version}",
-  "name": "Neodymium BTW",
-  "description": "",
+  "name": "Claritas",
+  "description": "Chunk rendering and distant terrain for Better Than Wolves Community Edition",
   "authors": [
     "Makamys",
-    "Arminias"
+    "Arminias",
+    "elmi2305"
   ],
   "contact": {
+    "sources": "https://github.com/elmi2305/Claritas",
+    "issues": "https://github.com/elmi2305/Claritas/issues"
   },
-
-  "license": "LGPL-3.0",
-  "icon": "assets/modid/icon.png",
-
-  "environment": "*",
+  "license": "LGPL-3.0-only",
+  "environment": "client",
   "entrypoints": {
     "main": [
       "makamys.neodymium.Neodymium"
@@ -34,7 +34,7 @@
     "minecraft": "1.6.4"
   },
   "custom": {
-    "btw:addon_prefix": "ND"
+    "btw:addon_prefix": "CLARITAS"
   },
   "accessWidener": "neodymium.accesswidener"
 }

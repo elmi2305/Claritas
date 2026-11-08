@@ -1,3 +1,10 @@
+/*
+ * Adapted from BTW-Community/Neodymium v0.4.1, commit
+ * 600e29a4d1877bec9ca02e9e23970bac42b1fcfc.
+ * Copyright (C) 2022 makamys and Neodymium contributors.
+ * SPDX-License-Identifier: LGPL-3.0-only
+ * Direct BTW base-source integration; see third_party/NEODYMIUM.md.
+ */
 package makamys.neodymium.renderer;
 
 import static makamys.neodymium.Constants.LOGGER;
@@ -10,7 +17,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
-import gnu.trove.list.array.TIntArrayList;
+import makamys.neodymium.util.IntBucket;
 import makamys.neodymium.Neodymium;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
@@ -83,9 +90,10 @@ public class ChunkMesh extends Mesh {
             errors.add("Unsupported draw mode: " + t.drawMode);
         }
         boolean triangulate = t.drawMode == GL11.GL_QUADS;
+        boolean indexed=Neodymium.renderer.indexedTerrain;
         if (drawMode == -1) {
             drawMode = GL11.GL_TRIANGLES;
-            verticesPerPolygon = 3;
+            verticesPerPolygon = indexed?4:3;
         }
 
         if(!t.hasTexture) {
@@ -105,17 +113,20 @@ public class ChunkMesh extends Mesh {
         FLAGS.hasColor = t.hasColor;
 
         int inputVertices = triangulate ? 4 : 3;
-        int outputVertexMultiplier = triangulate ? 2 : 1;
+        int outputVertexMultiplier = triangulate&&!indexed ? 2 : 1;
 
         int tessellatorVertexSize = Neodymium.util.vertexSizeInTessellator();
-        int polygonSize = Neodymium.util.polygonSize(3) * outputVertexMultiplier;
+        int polygonSize = Neodymium.util.polygonSize(verticesPerPolygon) * outputVertexMultiplier;
 
         int polygonCount = t.vertexCount / inputVertices;
 
         var buf = polygonBuf.get();
         buf.ensureCapacity(polygonCount * polygonSize);
         for(int polygonI = 0; polygonI < polygonCount; polygonI++) {
-            boolean deleted = MeshPolygon.processPolygon(t.rawBuffer, polygonI * inputVertices * tessellatorVertexSize, buf.data, buf.size, NeoRegion.toRelativeOffset(-t.xOffset), NeoRegion.toRelativeOffset(-t.yOffset), NeoRegion.toRelativeOffset(-t.zOffset), triangulate, FLAGS);
+            boolean deleted = indexed
+                ? MeshPolygon.processQuad(t.rawBuffer,polygonI*inputVertices*tessellatorVertexSize,buf.data,buf.size,
+                    NeoRegion.toRelativeOffset(-t.xOffset),NeoRegion.toRelativeOffset(-t.yOffset),NeoRegion.toRelativeOffset(-t.zOffset),triangulate,FLAGS)
+                : MeshPolygon.processPolygon(t.rawBuffer, polygonI * inputVertices * tessellatorVertexSize, buf.data, buf.size, NeoRegion.toRelativeOffset(-t.xOffset), NeoRegion.toRelativeOffset(-t.yOffset), NeoRegion.toRelativeOffset(-t.zOffset), triangulate, FLAGS);
             if (!deleted) {
                 buf.size += polygonSize;
             }
@@ -185,13 +196,16 @@ public class ChunkMesh extends Mesh {
             MeshPolygonBucketSort::new);
 
     private ByteBuffer createBuffer(int[] polygons) {
-        var stride = Neodymium.renderer.getStride();
+        var polygonSize = Neodymium.util.polygonSize(verticesPerPolygon);
+        shortPositions=pass==0 && Config.lodEnabled && Config.lodOptimize && !Config.shortUV
+                && Neodymium.util==makamys.neodymium.renderer.compat.RenderUtilVanilla.INSTANCE
+                && exactShortPositions(polygons,polygonSize);
+        var stride = shortPositions?24:Neodymium.renderer.getStride();
         ByteBuffer buffer = BufferUtils.createByteBuffer(polygonCount * verticesPerPolygon * stride);
         BufferWriter out = new BufferWriter(buffer);
         
         boolean sortByNormals = pass == 0;
 
-        var polygonSize = Neodymium.util.polygonSize(verticesPerPolygon);
         int[] indices = null;
         if(sortByNormals) {
             indices = threadBucketer.get().sort(polygons, polygonSize, polygonCount);
@@ -203,24 +217,43 @@ public class ChunkMesh extends Mesh {
             if(subMeshStart[subMeshStartIdx] == -1) {
                 subMeshStart[subMeshStartIdx] = i;
             }
-            Neodymium.util.writeMeshPolygonToBuffer(polygons, index * polygonSize, out, stride, verticesPerPolygon);
+            if(shortPositions)writeShortPolygon(polygons,index*polygonSize,out);
+            else Neodymium.util.writeMeshPolygonToBuffer(polygons, index * polygonSize, out, stride, verticesPerPolygon);
         }
 
         
         buffer.flip();
         return buffer;
     }
-    
-    void destroy() {
-        if(buffer != null) {
-            usedRAM.getAndAdd(-buffer.limit());
-            instances.getAndDecrement();
-            buffer = null;
-            
-            if(gpuStatus == Mesh.GPUStatus.SENT) {
-                gpuStatus = Mesh.GPUStatus.PENDING_DELETE;
-            }
+
+    private boolean exactShortPositions(int[] polygons,int polygonSize){
+        int vertexSize=Neodymium.util.vertexSizeInPolygonBuffer();
+        for(int p=0;p<polygonCount;++p)for(int v=0;v<verticesPerPolygon;++v)for(int axis=0;axis<3;++axis){
+            float value=Float.intBitsToFloat(polygons[p*polygonSize+v*vertexSize+axis])*64f;
+            if(value!=(short)value)return false;
         }
+        return true;
+    }
+    private void writeShortPolygon(int[] polygons,int first,BufferWriter out){
+        int vertexSize=Neodymium.util.vertexSizeInPolygonBuffer();
+        for(int v=0;v<verticesPerPolygon;++v){
+            int at=first+v*vertexSize;
+            out.writeShort((short)(Float.intBitsToFloat(polygons[at])*64f));
+            out.writeShort((short)(Float.intBitsToFloat(polygons[at+1])*64f));
+            out.writeShort((short)(Float.intBitsToFloat(polygons[at+2])*64f));
+            out.writeShort((short)0); // Align UVs and the vertex stride to four bytes.
+            for(int a=3;a<7;++a)out.writeInt(polygons[at+a]);
+        }
+    }
+    
+    private boolean destroyed;
+    public void discardStagingBuffer() {
+        if(buffer!=null) {usedRAM.addAndGet(-buffer.limit());buffer=null;}
+    }
+    void destroy() {
+        if(destroyed)return;
+        destroyed=true;discardStagingBuffer();instances.decrementAndGet();
+        if(attachedManager!=null)attachedManager.deleteMesh(this);
     }
     
     @Override
@@ -228,17 +261,7 @@ public class ChunkMesh extends Mesh {
         destroy();
     }
     
-    static List<ChunkMesh> getChunkMesh(int theX, int theY, int theZ) {
-        WorldRenderer wr = new WorldRenderer(Minecraft.getMinecraft().theWorld, new ArrayList<TileEntity>(), theX * 16, theY * 16, theZ * 16, 100000);
-    
-        wr.isWaitingOnOcclusionQuery = false;
-        wr.isVisible = true;
-        wr.isInFrustum = true;
-        wr.chunkIndex = 0;
-        wr.markDirty();
-        wr.updateRenderer();
-        return ((NeodymiumWorldRenderer)wr).nd$getChunkMeshes();
-    }
+
 
     public WorldRenderer wr() {
         return wr;
@@ -363,13 +386,13 @@ public class ChunkMesh extends Mesh {
 
     public static class MeshPolygonBucketSort {
         private static final int bucketCount = NORMAL_ORDER_TO_POLYGON_NORMAL.length;
-        private final TIntArrayList[] buckets;
+        private final IntBucket[] buckets;
         private int[] resultBuffer;
 
         public MeshPolygonBucketSort() {
-            buckets = new TIntArrayList[bucketCount];
+            buckets = new IntBucket[bucketCount];
             for (int i = 0; i < bucketCount; i++) {
-                buckets[i] = new TIntArrayList();
+                buckets[i] = new IntBucket();
             }
         }
 

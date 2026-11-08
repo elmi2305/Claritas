@@ -16,7 +16,7 @@ in float PlayerLight;
 in vec4 Color;
 in vec4 Viewport;
 //in mat4 ProjInv;
-in vec4 FogColor;
+uniform vec4 fogColor;
 in vec2 FogStartEnd;
 in float FogFactor;
 
@@ -30,6 +30,7 @@ uniform sampler2D lightTexG;
 uniform sampler2D lightTexB;
 #else
 uniform sampler2D lightTex;
+uniform int useLightmap;
 #endif
 
 #ifdef DYN_LIGHTS
@@ -58,9 +59,9 @@ void main()
         texCoord /= 32768.0;
 #endif
     vec4 texColor = texture(atlas, texCoord);
-	
-    vec4 colorMult = Color / 256.0;
-	
+
+    vec4 colorMult = Color / 255.0;
+
     vec4 lightyColor;
 #ifdef RPLE
 	// RPLE assumes that we're using the legacy opengl pipeline, so it creates 3 textures:
@@ -89,6 +90,7 @@ void main()
             lightTexCoord = dynLightMix(lightTexCoord, computeDynamicLights());
 #endif
         lightyColor = texture(lightTex, lightTexCoord);
+        if(useLightmap==0)lightyColor=vec4(1.0);
     #endif
     vec4 rasterColor;
 #ifdef PASS_0
@@ -96,9 +98,9 @@ void main()
 #else
         rasterColor = (texColor * colorMult) * lightyColor;
 #endif
-	
+
 #ifdef RENDER_FOG
-		FragColor = vec4(mix(FogColor.xyz, rasterColor.xyz, FogFactor), rasterColor.w);
+		FragColor = vec4(mix(fogColor.xyz, rasterColor.xyz, FogFactor), rasterColor.w);
 #else
 		FragColor = rasterColor;
 #endif

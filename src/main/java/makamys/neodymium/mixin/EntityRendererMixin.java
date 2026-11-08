@@ -1,84 +1,55 @@
 package makamys.neodymium.mixin;
 
-import makamys.neodymium.Neodymium;
+import makamys.neodymium.lod.*;
 import net.minecraft.src.*;
-import org.lwjgl.opengl.*;
-import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.Unique;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
-import org.spongepowered.asm.mixin.injection.Slice;
+import org.objectweb.asm.Opcodes;
+import org.lwjgl.opengl.GL11;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(EntityRenderer.class)
-public class EntityRendererMixin {
+public abstract class EntityRendererMixin implements LodHooks.Lightmap {
+    @Shadow @Final private DynamicTexture lightmapTexture;
+    @Shadow public float farPlaneDistance;
     @Shadow private Minecraft mc;
-    @Unique
-    private static boolean openGL14;
-    @Unique
-    private static boolean field_153211_u;
 
-    @Inject(method = "<init>", at = @At("RETURN"))
-    private void initMixin(Minecraft par1Minecraft, CallbackInfo ci) {
-        ContextCapabilities var0 = GLContext.getCapabilities();
-        openGL14 = var0.OpenGL14 || var0.GL_EXT_blend_func_separate;
-        field_153211_u = var0.GL_EXT_blend_func_separate && !var0.OpenGL14;
+    @Shadow
+    private void renderCloudsCheck(RenderGlobal renderGlobal, float partialTick) {
+        throw new AssertionError();
     }
 
-    @Redirect(method = "renderWorld",
-            at = @At(value = "INVOKE", target = "Lorg/lwjgl/opengl/GL11;glColorMask(ZZZZ)V", ordinal = 0, remap = false),
-            slice = @Slice(from = @At(value = "INVOKE", target = "Lcom/prupe/mcpatcher/renderpass/RenderPass;setAmbientOcclusion(Z)Z", ordinal = 1, remap = false)))
-    private void glColorMaskMixin(boolean red, boolean green, boolean blue, boolean alpha) {
-        GL11.glEnable(GL11.GL_BLEND);
+    public int claritas$lightmapTexture() { return lightmapTexture.getGlTextureId(); }
+
+    @Redirect(method = "setupCameraTransform", at = @At(value = "FIELD", target = "Lnet/minecraft/src/EntityRenderer;farPlaneDistance:F", opcode = Opcodes.PUTFIELD))
+    private void claritas$farPlane(EntityRenderer renderer, float vanillaDistance) {
+        farPlaneDistance = LodManager.isActive() ? LodSettings.radius() : vanillaDistance;
     }
 
-    @Redirect(method = "renderWorld",
-            at = @At(value = "INVOKE", target = "Lnet/minecraft/src/RenderGlobal;sortAndRender(Lnet/minecraft/src/EntityLivingBase;ID)I", ordinal = 0),
-            slice = @Slice(from = @At(value = "INVOKE", target = "Lcom/prupe/mcpatcher/renderpass/RenderPass;setAmbientOcclusion(Z)Z", ordinal = 1, remap = false)))
-    private int glColorMaskMixin(RenderGlobal renderGlobal, EntityLivingBase par1EntityLiving, int par2, double par3) {
-
-        glBlendFunc(770, 771, 1, 0);
-        return 0;
+    @Inject(method = "setupFog", at = @At("RETURN"))
+    private void claritas$fog(int type, float partialTick, CallbackInfo ci) {
+        LodManager.adjustFog(type, farPlaneDistance);
     }
 
-    @Inject(method = "renderWorld",
-            at = @At(value = "INVOKE", target = "Lorg/lwjgl/opengl/GL11;glColorMask(ZZZZ)V", ordinal = 3, remap = false),
-            slice = @Slice(from = @At(value = "INVOKE", target = "Lcom/prupe/mcpatcher/renderpass/RenderPass;setAmbientOcclusion(Z)Z", ordinal = 1, remap = false)))
-    private void glColorMaskMixin2(float par1, long par2, CallbackInfo ci) {
-        this.mc.renderGlobal.sortAndRender(this.mc.renderViewEntity, 1, par1);
+    @Redirect(method = "renderWorld", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/src/EntityRenderer;renderCloudsCheck(Lnet/minecraft/src/RenderGlobal;F)V", ordinal = 0))
+    private void claritas$deferClouds(EntityRenderer renderer, RenderGlobal renderGlobal, float partialTick) {
+        if (!LodManager.isActive())
+            renderCloudsCheck(renderGlobal, partialTick);
     }
 
-    @Inject(method = "renderWorld",
-            at = @At(value = "INVOKE", target = "Lorg/lwjgl/opengl/GL11;glShadeModel(I)V", ordinal = 1, remap = false),
-            slice = @Slice(from = @At(value = "INVOKE", target = "Lcom/prupe/mcpatcher/renderpass/RenderPass;setAmbientOcclusion(Z)Z", ordinal = 1, remap = false)))
-    private void glShadeModelMixin(float par1, long par2, CallbackInfo ci) {
-        GL11.glDisable(GL11.GL_BLEND);
-    }
-
-    @Unique
-    private static void glBlendFunc(int p_148821_0_, int p_148821_1_, int p_148821_2_, int p_148821_3_)
-    {
-        if (openGL14)
-        {
-            if (field_153211_u)
-            {
-                EXTBlendFuncSeparate.glBlendFuncSeparateEXT(p_148821_0_, p_148821_1_, p_148821_2_, p_148821_3_);
-            }
-            else
-            {
-                GL14.glBlendFuncSeparate(p_148821_0_, p_148821_1_, p_148821_2_, p_148821_3_);
-            }
+    @Inject(method = "renderWorld", at = @At(value = "INVOKE", shift = At.Shift.AFTER, ordinal = 1,
+            target = "Lnet/minecraft/src/RenderGlobal;sortAndRender(Lnet/minecraft/src/EntityLivingBase;ID)I"))
+    private void claritas$cloudsAfterTerrain(float partialTick, long deadline, CallbackInfo ci) {
+        if (!LodManager.isActive() || mc.renderViewEntity.posY >= 128.0 || !mc.gameSettings.shouldRenderClouds())
+            return;
+        // The LOD pass clears depth and then resolves it to the native projection.
+        // Draw the early clouds against that resolved depth and before translucent terrain.
+        GL11.glPushAttrib(GL11.GL_FOG_BIT | GL11.GL_ENABLE_BIT | GL11.GL_COLOR_BUFFER_BIT | GL11.GL_TEXTURE_BIT);
+        try {
+            renderCloudsCheck(mc.renderGlobal, partialTick);
+        } finally {
+            GL11.glPopAttrib();
         }
-        else
-        {
-            GL11.glBlendFunc(p_148821_0_, p_148821_1_);
-        }
-    }
-
-    @Inject(method = "setupFog", at = @At("HEAD"))
-    private void setupFogMixin(int par1, float par2, CallbackInfo ci) {
-        Neodymium.instance.onRenderFog();
     }
 }

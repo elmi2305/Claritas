@@ -1,25 +1,26 @@
 package makamys.neodymium.mixin.lod;
 
-import makamys.neodymium.lod.LodManager;
+import makamys.neodymium.lod.*;
 import net.minecraft.src.Chunk;
 import net.minecraft.src.World;
-import org.spongepowered.asm.mixin.Final;
-import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Tells the LOD system when the client receives chunk data. */
 @Mixin(Chunk.class)
-public class ChunkLodMixin {
+public abstract class ChunkLodMixin implements LodHooks.ChunkData {
     @Shadow public World worldObj;
-    @Shadow @Final public int xPosition;
-    @Shadow @Final public int zPosition;
+    @Shadow @Final public int xPosition, zPosition;
+    @Unique private long claritas$version;
+
+    public long claritas$dataVersion() { return claritas$version; }
 
     @Inject(method = "fillChunk", at = @At("RETURN"))
-    private void nd$onFillChunk(byte[] data, int primaryMask, int addMask, boolean fullChunk, CallbackInfo ci) {
-        if (worldObj != null && worldObj.isRemote)
-            LodManager.markClientChunkDirty(xPosition, zPosition);
+    private void claritas$received(byte[] data, int primaryMask, int addMask, boolean full, CallbackInfo ci) {
+        if (worldObj == null || !worldObj.isRemote) return;
+        if (full) {
+            claritas$version = ++LodHooks.clientDataRevision;
+            LodManager.markClientChunkReceived(xPosition, zPosition);
+        } else LodManager.markClientChunkDirty(xPosition, zPosition);
     }
 }

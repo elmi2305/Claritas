@@ -19,12 +19,12 @@ uniform vec4 fogColor;
 uniform vec2 fogStartEnd;
 uniform int fogMode;
 uniform float fogDensity;
+uniform int radialFog;
+uniform float horizontalFogBlend;
+uniform float terrainYOffset;
 
-// Region origin minus the camera's integer block position (exact), and the camera's fractional position.
-// Splitting it like this makes vertices shared by two regions end up exactly in the same place: with a
-// single float (origin - camera) per region, the rounding differs between regions and leaves cracks.
 uniform vec3 renderOffset;
-uniform vec3 cameraFrac;
+uniform float positionScale;
 
 out vec2 TexCoord;
 #ifdef RPLE
@@ -40,15 +40,14 @@ out vec3 UPos;
 out vec4 Color;
 out vec4 Viewport;
 //out mat4 ProjInv;
-out vec4 FogColor;
 out vec2 FogStartEnd;
 out float FogFactor; // -1 means: disable fog
 
 void main()
 {
-    vec3 regionPos = aPos + renderOffset;
-    vec4 untransformedPos = vec4(regionPos - cameraFrac + vec3(0.0, 0.12, 0.0), 1.0);
-    gl_Position = proj * modelView * untransformedPos;
+    vec4 untransformedPos = (vec4(aPos * positionScale, 1.0) + vec4(renderOffset.x, renderOffset.y + terrainYOffset, renderOffset.z, 0));
+    vec4 eyeSpacePos = modelView * untransformedPos;
+    gl_Position = proj * eyeSpacePos;
 	TexCoord = aTexCoord;
 #ifdef RPLE
 	BTexCoordR = aBTexCoordR;
@@ -64,18 +63,22 @@ void main()
 
 	Viewport = viewport;
 	//ProjInv = projInv;
-	FogColor = fogColor;
 
 	if(fogStartEnd.x >= 0.0 && fogStartEnd.y >= 0.0){
 		float s = fogStartEnd.x;
 		float e = fogStartEnd.y;
-		float c = length(untransformedPos);
+		// Match the compatibility renderer used by clouds, entities and LOD.
+		float c = radialFog != 0 ? length(eyeSpacePos.xyz) : abs(eyeSpacePos.z);
+		// Match the altitude-aware LOD fog metric across the native handoff.
+		c=mix(c,length(untransformedPos.xz),horizontalFogBlend);
 
 		float fogFactor = fogMode == 0x2601
 						? clamp((e - c) / (e - s), 0, 1) /* GL_LINEAR */
-						: exp(-fogDensity * c); /* GL_EXP */
+						: fogMode == 0x0801 ? exp(-(fogDensity*c)*(fogDensity*c))
+                                                : exp(-fogDensity * c);
 
 
+		if(fogMode==0x2601)fogFactor*=mix(1.0,clamp((e-length(untransformedPos.xz))/max(1.0,e*0.25),0.0,1.0),horizontalFogBlend);
 		FogFactor = fogFactor;
 	} else {
 		FogFactor = -1.0;

@@ -1,8 +1,17 @@
-Neodymium
+Claritas
+SPDX-License-Identifier: LGPL-3.0-only
+
+Based on Neodymium by makamys and the Better Than Wolves Community port by
+Arminias and contributors. Original Neodymium notice:
 Copyright (C) 2022 makamys
+
+Claritas modifications by elmi2305 and contributors, 2026-11-08. These
+include the blocky terrain renderer integration, LOD sampling and meshing,
+native terrain handoff, cloud compositing, and build setup. See
+third_party/NEODYMIUM.md for the upstream revisions.
 
 This program is free software: you can redistribute it and/or modify it under the terms of the GNU Lesser General Public License as published by the Free Software Foundation, only version 3 of the License.
 
-This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more details.
 
-You should have received a copy of the GNU Lesser General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
+See COPYING.LGPL and COPYING.GPL for the license texts.

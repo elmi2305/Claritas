@@ -52,8 +52,9 @@ public class Util {
     }
 
     public static String readFile(String path){
-        try {
-            return new String(Files.readAllBytes(Util.getResourcePath(path)));
+        try (var stream = Util.class.getResourceAsStream("/assets/neodymium/" + path)) {
+            if (stream == null) throw new IOException("Missing Claritas resource: " + path);
+            return new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
         } catch (IOException e) {
             e.printStackTrace();
         }

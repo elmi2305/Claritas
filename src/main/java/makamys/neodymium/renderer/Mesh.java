@@ -1,3 +1,10 @@
+/*
+ * Adapted from BTW-Community/Neodymium v0.4.1, commit
+ * 600e29a4d1877bec9ca02e9e23970bac42b1fcfc.
+ * Copyright (C) 2022 makamys and Neodymium contributors.
+ * SPDX-License-Identifier: LGPL-3.0-only
+ * Direct BTW base-source integration; see third_party/NEODYMIUM.md.
+ */
 package makamys.neodymium.renderer;
 
 import java.nio.ByteBuffer;
@@ -22,15 +29,9 @@ public abstract class Mesh {
     public NeoRegion containingRegion;
 	public int verticesPerPolygon = -1;
 	public int drawMode = -1;
+	/** Exact Q6 signed-short positions; other meshes retain their float layout. */
+	public boolean shortPositions;
 	
-	public int chunkX() {
-	    return x;
-	}
-
-	public int chunkZ() {
-	    return z;
-	}
-
 	public double distSq(double x2, double y2, double z2) {
 	    return Util.distSq(x + 0.5, y + 0.5, z + 0.5, x2, y2, z2);
 	}

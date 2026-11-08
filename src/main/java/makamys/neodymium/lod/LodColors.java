@@ -1,3 +1,6 @@
+/* Derived from BTW-Community/Neodymium feature/slop-od, commit 5aee3d831c0fd5f048fc7f10ee2be85942b58ea0.
+ * Copyright (C) makamys, Arminias and Neodymium contributors. SPDX-License-Identifier: LGPL-3.0-only
+ * Adapted for Claritas. See COPYING.LGPL and COPYING.GPL. */
 package makamys.neodymium.lod;
 
 import net.minecraft.src.*;
@@ -63,7 +66,7 @@ public final class LodColors {
     /** (Re)builds the tables if the block atlas changed. Needs a current GL context. */
     public static void ensureBuilt() {
         Minecraft mc = Minecraft.getMinecraft();
-        TextureObject tex = mc.renderEngine.getTexture(TextureMap.locationBlocksTexture);
+        TextureObject tex = mc.getTextureManager().getTexture(TextureMap.locationBlocksTexture);
         if (tex == null)
             return;
         int texId = tex.getGlTextureId();
@@ -153,10 +156,17 @@ public final class LodColors {
                         t.sideIcon[st] = (char) iconId;
                     }
                 }
-                t.water[st] = b.blockMaterial == Material.water;
+                t.water[st] = b.blockMaterial == Material.water || b.blockMaterial == Material.ice;
             }
         }
 
+        try {
+            Icon snowSide=Block.grass.iconSnowSide;
+            if(snowSide!=null && !iconIds.containsKey(snowSide)) {
+                float[] d=analyzeIcon(atlas,w,h,snowSide,false);
+                if(d!=null){iconIds.put(snowSide,icons.size());icons.add(d);}
+            }
+        } catch(Throwable ignored) {}
         t.iconCount = icons.size();
         t.iconRect = new float[t.iconCount * 4];
         t.iconAvg = new float[t.iconCount * 4];
@@ -355,6 +365,15 @@ public final class LodColors {
     public static int snowySideColor() {
         Table t = table;
         return t != null ? t.snowSideColor : 0xFFD8D8D8;
+    }
+
+    public static int snowySideIcon() {return table==null?0:table.snowSideIcon;}
+
+    public static float surfaceOffset(int state) {
+        int id=state>>4;
+        if(id>0 && id<Block.blocksList.length && Block.blocksList[id]!=null
+                && Block.blocksList[id].blockMaterial==Material.water)return -1f/9f;
+        return Block.snow!=null && id==Block.snow.blockID ? -1f+((state&7)+1)/8f : 0;
     }
 
     /**

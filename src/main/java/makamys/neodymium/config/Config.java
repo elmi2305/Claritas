@@ -75,8 +75,12 @@ public class Config extends BTWAddon {
     
     // --- Level of detail (LOD) rendering of distant terrain ---
     public static boolean lodEnabled = true;
-    public static int lodDistance = 256;
-    public static int lodQuality = 64;
+    public static int lodDistance = 32;
+    public static final boolean optimize = true, indexedQuads = true, lodOptimize = true;
+    public static final boolean lodSurfaceGenerator = true;
+    public static final int lodValidateSurfaceSamples = 4;
+    public static boolean indirect = true, fixedFunction;
+    public static int lodQuality = 128;
     public static boolean lodGenerate = true;
     public static int lodGenBudgetMs = 20;
     public static boolean lodDiskCache = true;
@@ -125,6 +129,44 @@ public class Config extends BTWAddon {
         }
     }*/
     
+    private static java.nio.file.Path lodSettingsPath() {
+        return net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("claritas-lod.properties");
+    }
+
+    private static void loadLodSettings() {
+        java.nio.file.Path path = lodSettingsPath();
+        if (!java.nio.file.Files.isRegularFile(path)) return;
+        java.util.Properties settings = new java.util.Properties();
+        try (var input = java.nio.file.Files.newInputStream(path)) {
+            settings.load(input);
+            int distance = Integer.parseInt(settings.getProperty("distance", Integer.toString(lodDistance)));
+            int quality = Integer.parseInt(settings.getProperty("quality", Integer.toString(lodQuality)));
+            lodDistance = Math.max(16, Math.min(1024, distance));
+            lodQuality = Math.max(16, Math.min(512, quality == 96 ? 128 : quality == 192 ? 256 : quality));
+        } catch (java.io.IOException | IllegalArgumentException e) {
+            System.getLogger("Claritas").log(System.Logger.Level.WARNING, "Could not read Claritas LOD settings", e);
+        }
+    }
+
+    public static void setLodSettings(int distance, int quality) {
+        lodDistance = Math.max(16, Math.min(1024, distance));
+        lodQuality = Math.max(16, Math.min(512, quality));
+        java.util.Properties settings = new java.util.Properties();
+        settings.setProperty("distance", Integer.toString(lodDistance));
+        settings.setProperty("quality", Integer.toString(lodQuality));
+        java.nio.file.Path path = lodSettingsPath();
+        try {
+            java.nio.file.Files.createDirectories(path.getParent());
+            java.nio.file.Path temporary = path.resolveSibling(path.getFileName() + ".tmp");
+            try (var output = java.nio.file.Files.newOutputStream(temporary)) {
+                settings.store(output, "Claritas LOD settings");
+            }
+            java.nio.file.Files.move(temporary, path, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.io.IOException e) {
+            System.getLogger("Claritas").log(System.Logger.Level.WARNING, "Could not save Claritas LOD settings", e);
+        }
+    }
+
     public static void reloadConfig() {
         //reloadConfig(null);
     }
@@ -154,8 +196,8 @@ public class Config extends BTWAddon {
         config.registerBoolean("enableVanillaChunkMeshes", false, "Enable building of vanilla chunk meshes. Makes it possible to switch to the vanilla renderer on the fly, at the cost of reducing chunk update performance.");
         config.registerBoolean("parallelMeshBuilding", false, "Build chunk meshes in parallel on multiple threads. Significantly improves chunk rebuild performance but may cause issues on some systems. Experimental feature.");
         config.registerBoolean("lodEnabled", true, "Render simplified level-of-detail terrain beyond the normal render distance.");
-        config.registerInt("lodDistance", 256, 16, 2048, "How far LOD terrain is rendered, in chunks (256 = 4096 blocks).");
-        config.registerInt("lodQuality", 64, 16, 256, "LOD detail. Terrain cells are never larger than (distance / lodQuality) blocks, so detail falls off gradually with distance. Higher = more detail, more GPU and generation work.");
+        config.registerInt("lodDistance", 32, 16, 1024, "How far LOD terrain is rendered, in chunks (256 = 4096 blocks).");
+        config.registerInt("lodQuality", 128, 16, 512, "LOD detail. Terrain cells are never larger than (distance / lodQuality) blocks, so detail falls off gradually with distance. Higher = more detail, more GPU and generation work.");
         config.registerBoolean("lodGenerate", true, "In singleplayer, generate LOD data for terrain that hasn't been explored yet (in the background, on the integrated server thread).");
         config.registerInt("lodGenBudgetMs", 20, 0, 40, "At most this many milliseconds per server tick may be spent generating LOD data for unexplored terrain (only the idle part of the tick is used).");
         config.registerBoolean("lodDiskCache", true, "Cache LOD data on disk (in the neodymium-lod folder) so it doesn't need to be regenerated.");
@@ -190,6 +232,7 @@ public class Config extends BTWAddon {
         lodGenerate = config.getBoolean("lodGenerate");
         lodGenBudgetMs = config.getInt("lodGenBudgetMs");
         lodDiskCache = config.getBoolean("lodDiskCache");
+        loadLodSettings();
     }
 
 

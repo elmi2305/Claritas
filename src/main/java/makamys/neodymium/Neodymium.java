@@ -107,13 +107,13 @@ public class Neodymium implements ModInitializer, PreLaunchEntrypoint
             }
     	    
     	    if(criticalWarns.isEmpty() || Config.ignoreIncompatibilities) {
-                updateRenderUtil();
+                util = RenderUtilVanilla.INSTANCE;
     	        renderer = new NeoRenderer(newWorld);
     	        renderer.hasIncompatibilities = !warns.isEmpty() || !criticalWarns.isEmpty();
     	    }
         }
     	rendererWorld = newWorld;
-    	makamys.neodymium.lod.LodManager.onWorldChanged(renderer != null ? newWorld : null);
+        makamys.neodymium.lod.LodManager.onWorldChanged(renderer != null && makamys.neodymium.lod.LodSettings.supports(newWorld) ? newWorld : null);
     }
     
     /*@SubscribeEvent
@@ -149,6 +149,11 @@ public class Neodymium implements ModInitializer, PreLaunchEntrypoint
         WarningHelper.reset();
     }
     
+    public static void fail(String reason) {
+        Config.enabled = false;
+        System.err.println("[Claritas] " + reason);
+    }
+
     public static boolean isActive() {
         return renderer != null && renderer.hasInited && !renderer.destroyPending;
     }
