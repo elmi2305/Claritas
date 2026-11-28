@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_17",
   "mixins": [
     "EntityRendererMixin",
+    "lod.EntityRendererLodMixin",
     "MinecraftMixin",
     "MixinRenderGlobal",
     "MixinTessellator",
@@ -19,6 +20,7 @@
     "lod.MinecraftServerLodMixin",
     "lod.TranslucentEdgeLodMixin",
     "lod.ChunkGeneratorMixin",
+    "lod.ServerChunkResidencyMixin",
     "lod.ChunkSendMixin",
     "lod.IntCacheMixin",
     "lod.NoiseArrayMixin"
@@ -28,13 +30,17 @@
     "maxShiftBy": 5
   },
   "client": [
+    "sound.SoundSystemCommandMixin",
+    "sound.SoundManagerCommandAccessMixin",
     "MixinGuiMainMenu",
     "lod.ChunkUnloadMixin",
     "lod.FluidHeightMixin",
+    "lod.FluidEdgeLodMixin",
     "lod.RenderListMixin",
     "lod.ChunkLightCacheMixin",
     "lod.FrustumMixin",
     "lod.ClippingHelperMixin",
-    "lod.VideoSettingsMixin"
+    "lod.VideoSettingsMixin",
+    "lod.ZoomMixin"
   ]
 }

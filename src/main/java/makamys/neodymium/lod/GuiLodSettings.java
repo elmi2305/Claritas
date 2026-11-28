@@ -5,23 +5,42 @@ import makamys.neodymium.config.Config;
 
 /** LOD controls belong to the base video settings, including ordinary launches. */
 public final class GuiLodSettings extends GuiScreen {
-    private static final int[] DISTANCES={256,512,1024,2048,4096,8192,LodSettings.MAX_RADIUS};
+    private static final int[] DISTANCES=LodSettings.distances();
     private static final int[] QUALITIES={32,64,128,256,512};
     private static final String[] QUALITY_NAMES={"Low","Medium","High","Ultra","Extreme"};
+    private static final int[] SATELLITE_DETAILS={0,160,192,224,256,512};
+    private static final int[] BUDGETS={0,512,1024,2048,3072,4096,6144,8192};
+    private static final int[] THREADS={0,1,2,3,4,6,8};
     private final GuiScreen parent;
-    private int distance,quality;
+    private int distance,quality,satelliteDetail,loading,threads,memory,gpuWork;
+    private boolean generate,cache,loadingFog;
 
     public GuiLodSettings(GuiScreen parent) {
         this.parent=parent;
         distance=LodSettings.radius();quality=Config.lodQuality;
+        satelliteDetail=Config.lodSatelliteDetail;
+        loading=Config.lodLoadingSpeed;threads=Config.lodThreads;memory=Config.lodGpuMemoryMb;
+        gpuWork=Config.lodGpuWork;
+        generate=Config.lodGenerate;cache=Config.lodDiskCache;loadingFog=Config.lodLoadingFog;
     }
 
     public void initGui() {
         buttonList.clear();
-        int y=height/6+20;
+        int y=Math.max(38,height/6);
         buttonList.add(new GuiButton(0,width/2-155,y,310,20,distanceText()));
-        buttonList.add(new GuiButton(1,width/2-155,y+24,310,20,qualityText()));
+        buttonList.add(new GuiButton(1,width/2-155,y+24,152,20,qualityText()));
+        buttonList.add(new GuiButton(8,width/2+3,y+24,152,20,loadingFogText()));
+        buttonList.add(new GuiButton(2,width/2-155,y+48,152,20,loadingText()));
+        buttonList.add(new GuiButton(3,width/2+3,y+48,152,20,threadsText()));
+        buttonList.add(new GuiButton(4,width/2-155,y+72,152,20,memoryText()));
+        buttonList.add(new GuiButton(7,width/2+3,y+72,152,20,gpuWorkText()));
+        buttonList.add(new GuiButton(5,width/2-155,y+96,152,20,"Generation: "+(generate?"On":"Off")));
+        buttonList.add(new GuiButton(6,width/2+3,y+96,152,20,"Cache next world: "+(cache?"On":"Off")));
+        buttonList.add(new GuiButton(9,width/2-155,y+120,310,20,satelliteDetailText()));
         buttonList.add(new GuiButton(200,width/2-100,height-32,I18n.getString("gui.done")));
+    }
+    private String satelliteDetailText(){
+        return "Satellite detail: "+(satelliteDetail==0?"Auto":satelliteDetail==512?"Full":Integer.toString(satelliteDetail));
     }
 
     private String distanceText(){return "LOD distance: "+distance+" blocks"+(distance>=4096?" (experimental)":"");}
@@ -30,11 +49,29 @@ public final class GuiLodSettings extends GuiScreen {
         return "LOD detail: Custom ("+quality+")";
     }
     private static int next(int[] choices,int current){for(int n:choices)if(n>current)return n;return choices[0];}
+    private String loadingText(){return "Loading: "+new String[]{"Smooth","Balanced","Fast"}[loading];}
+    private String threadsText(){return "Workers: "+(threads==0?"Auto":threads);}
+    private String memoryText(){return "Terrain VRAM: "+(memory==0?"Auto":memory+" MiB");}
+    private String gpuWorkText(){return "Terrain noise: "+new String[]{"CPU only","Balanced","High GPU"}[gpuWork];}
+    private String loadingFogText(){return "Loading fog: "+(loadingFog?"On":"Off");}
 
     protected void actionPerformed(GuiButton button) {
         if(button.id==0){distance=next(DISTANCES,distance);button.displayString=distanceText();}
         if(button.id==1){quality=next(QUALITIES,quality);button.displayString=qualityText();}
+        if(button.id==2){loading=(loading+1)%3;button.displayString=loadingText();}
+        if(button.id==3){threads=next(THREADS,threads);button.displayString=threadsText();}
+        if(button.id==4){memory=next(BUDGETS,memory);button.displayString=memoryText();}
+        if(button.id==5){generate=!generate;button.displayString="Generation: "+(generate?"On":"Off");}
+        if(button.id==6){cache=!cache;button.displayString="Cache next world: "+(cache?"On":"Off");}
+        if(button.id==7){gpuWork=(gpuWork+1)%3;button.displayString=gpuWorkText();}
+        if(button.id==8){loadingFog=!loadingFog;button.displayString=loadingFogText();}
+        if(button.id==9){satelliteDetail=next(SATELLITE_DETAILS,satelliteDetail);button.displayString=satelliteDetailText();}
         if(button.id==200) {
+            Config.lodLoadingSpeed=loading;Config.lodThreads=threads;Config.lodGpuMemoryMb=memory;Config.lodGenerate=generate;Config.lodDiskCache=cache;
+            Config.lodGpuWork=gpuWork;
+            Config.lodLoadingFog=loadingFog;
+            Config.lodSatelliteDetail=satelliteDetail;
+            makamys.neodymium.renderer.GpuMemoryLedger.configure(memory);LodLoading.applyWorkers();
             LodSettings.apply(distance, quality);
             mc.displayGuiScreen(parent);
         }
@@ -45,12 +82,17 @@ public final class GuiLodSettings extends GuiScreen {
     public void drawScreen(int mouseX,int mouseY,float partialTick) {
         drawDefaultBackground();
         drawCenteredString(fontRenderer,"Terrain LOD",width/2,18,0xFFFFFF);
-        int y=height/6+76;
-        drawCenteredString(fontRenderer,"Higher detail keeps distant hills and trees smaller.",width/2,y,0xCCCCCC);
-        drawCenteredString(fontRenderer,"Large distances and high detail take longer to load.",width/2,y+13,0xCCCCCC);
-        drawCenteredString(fontRenderer,"Detail also adapts to your height above the terrain.",width/2,y+26,0xCCCCCC);
-        drawCenteredString(fontRenderer,"Shorter distances concentrate detail nearby.",width/2,y+39,0xCCCCCC);
-        drawCenteredString(fontRenderer,"Done applies changes. LOD requires Far in the Overworld.",width/2,y+62,0xAAAAAA);
+        int y=Math.max(38,height/6)+146;
+        String hint="F3 + Right loads at 15 FPS. F3 + Left reloads terrain.";
+        int row=mouseY-Math.max(38,height/6);
+        if(row>=24&&row<44&&mouseX>=width/2)hint="Fog recedes as distant terrain becomes drawable.";
+        if(row>=48&&row<68)hint=mouseX<width/2?"Fast loading spends more frame time preparing terrain.":"More workers use more CPU; Auto leaves room for gameplay.";
+        if(row>=72&&row<92)hint=mouseX<width/2?"VRAM budget limits new terrain allocations.":"High GPU sends larger terrain noise batches to the GPU.";
+        if(row>=96&&row<116)hint=mouseX<width/2?"Generation prepares unexplored terrain in singleplayer.":"Disk-cache changes apply when entering the next world.";
+        if(row>=120&&row<140)hint="Higher detail in wide satellite views, up to your LOD detail setting.";
+        drawCenteredString(fontRenderer,hint,width/2,y,0xCCCCCC);
+        String zoomKey=LodZoom.key==null?"C":GameSettings.getKeyDisplayString(LodZoom.key.keyCode);
+        drawCenteredString(fontRenderer,"Hold "+zoomKey+" to zoom and scroll to adjust magnification.",width/2,y+13,0xCCCCCC);
         super.drawScreen(mouseX,mouseY,partialTick);
     }
 }

@@ -13,8 +13,8 @@ package makamys.neodymium.lod;
 public final class LodMath {
     public static final int CELLS = 16;
     public static final int CELL_COUNT = CELLS * CELLS;
-    /** Highest tile level. Level 9 cells are 512 blocks, tiles 8192 blocks wide. */
-    public static final int MAX_LEVEL = 9;
+    /** A 262144-block root keeps the root grid bounded at the largest supported radius. */
+    public static final int MAX_LEVEL = 14;
     /** Regions group 16x16 tiles of the same level for disk storage. */
     public static final int REGION_SHIFT = 4;
 
@@ -55,6 +55,18 @@ public final class LodMath {
     /** Size of a tile at the given level, in blocks. */
     public static int tileSizeBlocks(int level) {
         return CELLS << level;
+    }
+
+    /** A representative chunk near the cell midpoint, shared with one of the four child cells. */
+    static int coarseSampleOffset(int level) {
+        int chunksPerCell = 1 << (level - 4);
+        // Retain the smaller grid's low bits at every level. Alternating bits
+        // keep the point near the center instead of converging on an edge.
+        return (chunksPerCell - 1) & 0x55555555;
+    }
+
+    static int coarseSampleChunk(int level, int tile, int cell) {
+        return (tile << level) + (cell << (level - 4)) + coarseSampleOffset(level);
     }
 
     /** Distance in the XZ plane from a point to an axis-aligned square. */

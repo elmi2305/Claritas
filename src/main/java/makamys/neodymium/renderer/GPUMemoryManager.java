@@ -48,6 +48,7 @@ public class GPUMemoryManager {
     private final List<Mesh> sentMeshes = new ArrayList<>();
 
     private long bufferSizeBytes;
+    private long trackedVertexBytes;
     private final long maxBufferSizeBytes;
     public final boolean shortPositions;
     public final int vertexStride;
@@ -167,6 +168,7 @@ public class GPUMemoryManager {
 
         try {
             this.VBO = createVBO(bufferSizeBytes);
+            trackedVertexBytes=bufferSizeBytes;
             this.VAO = createVAO();
         } catch (Exception e) {
             destroyImpl();
@@ -268,7 +270,7 @@ public class GPUMemoryManager {
             if (mesh.gpuStatus == GPUStatus.SENT) {
                 var offset = nextMesh == 0 ? 0 : sentMeshes.get(nextMesh - 1).getEnd();
                 if (mesh.offset != offset) {
-                    moveMeshInVBO(mesh, offset);
+                    if(!moveMeshInVBO(mesh, offset)){compactionNeeded=true;return;}
                     moved++;
                 }
             } else if (mesh.gpuStatus == GPUStatus.PENDING_DELETE) {
@@ -354,11 +356,12 @@ public class GPUMemoryManager {
         piCount = refreshIntBuffer(piCount, BufferUtils.createByteBuffer(indexSize * verticesPerPolygon).asIntBuffer());
     }
 
-    private void moveMeshInVBO(Mesh mesh, long newOffset) {
-        moveBytesInVBO(mesh.offset, newOffset, mesh.bufferSize());
+    private boolean moveMeshInVBO(Mesh mesh, long newOffset) {
+        if(!moveBytesInVBO(mesh.offset, newOffset, mesh.bufferSize()))return false;
         mesh.iFirst = (int) (newOffset / vertexStride);
         mesh.offset = newOffset;
         Neodymium.renderer.invalidateCommands();
+        return true;
     }
 
     private void copyBytesToVBO(long offset, ByteBuffer bytes) {
@@ -370,16 +373,16 @@ public class GPUMemoryManager {
         glBindBuffer(GL_ARRAY_BUFFER, GL_ZERO);
     }
     
-    private void moveBytesInVBO(long sourceOffsetBytes, long targetOffsetBytes, long sizeBytes) {
+    private boolean moveBytesInVBO(long sourceOffsetBytes, long targetOffsetBytes, long sizeBytes) {
         if (sizeBytes == 0)
-            return;
+            return true;
 
         var targetEndBytes = targetOffsetBytes + sizeBytes;
         var sourceEndBytes = sourceOffsetBytes + sizeBytes;
 
         glBindBuffer(GL_ARRAY_BUFFER, VBO);
         if (sourceOffsetBytes <= targetEndBytes && sourceEndBytes >= targetOffsetBytes) {
-            prepareCopyBuffer(sizeBytes);
+            if(!prepareCopyBuffer(sizeBytes)){glBindBuffer(GL_ARRAY_BUFFER,GL_ZERO);return false;}
                     
             glBindBuffer(GL_COPY_WRITE_BUFFER, copyBuffer);
             
@@ -390,6 +393,7 @@ public class GPUMemoryManager {
             glCopyBufferSubData(GL_ARRAY_BUFFER, GL_ARRAY_BUFFER, sourceOffsetBytes, targetOffsetBytes, sizeBytes);
         }
         glBindBuffer(GL_ARRAY_BUFFER, GL_ZERO);
+        return true;
     }
 
     private void deleteBytesFromVBO(long offsetBytes, long sizeBytes) {
@@ -409,8 +413,9 @@ public class GPUMemoryManager {
             VAO = GL_ZERO;
         }
         if (VBO != GL_ZERO) {
-            glDeleteBuffers(VBO);
+            GpuBufferBudget.retire(GpuMemoryLedger.Kind.NATIVE_VERTEX,VBO,trackedVertexBytes);
             VBO = GL_ZERO;
+            trackedVertexBytes=0;
         }
     }
 
@@ -430,34 +435,29 @@ public class GPUMemoryManager {
         if(target<=bufferSizeBytes*3/4 && resizeVbo(target))++trims;
     }
     private boolean resizeVbo(long target){
+        int next=0;
         try{
-            int next=createVBO(target);
+            next=GpuBufferBudget.create(GpuMemoryLedger.Kind.NATIVE_VERTEX,GL_ARRAY_BUFFER,target,GL_STATIC_DRAW);
+            if(next==0)return false;
             glBindBuffer(GL_COPY_READ_BUFFER,VBO);glBindBuffer(GL_COPY_WRITE_BUFFER,next);
-            glCopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,0,0,end());
+            long copyBytes=end(),copyStart=System.nanoTime();
+            if(copyBytes>0)glCopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,0,0,copyBytes);
+            GpuMemoryLedger.copied(copyBytes,System.nanoTime()-copyStart);
             glBindBuffer(GL_COPY_READ_BUFFER,0);glBindBuffer(GL_COPY_WRITE_BUFFER,0);
-            glDeleteBuffers(VBO);VBO=next;bufferSizeBytes=target;
+            if(!GpuBufferBudget.copySucceeded())return false;
+            GpuBufferBudget.retire(GpuMemoryLedger.Kind.NATIVE_VERTEX,VBO,trackedVertexBytes);
+            VBO=next;next=0;bufferSizeBytes=target;trackedVertexBytes=target;
             Neodymium.renderer.bindMemoryManager(this);
             return true;
         }catch(Exception e){System.err.println("[Neodymium] Native buffer resize failed: "+e.getMessage());return false;}
+        finally{if(next!=0)GpuBufferBudget.retire(GpuMemoryLedger.Kind.NATIVE_VERTEX,next,target);glBindBuffer(GL_ARRAY_BUFFER,GL_ZERO);}
     }
     private static int createVBO(long sizeBytes) throws Exception {
-        flushGLError();
-
-        var vbo = glGenBuffers();
-        if (vbo == GL_ZERO)
-            throw new Exception("Failed to create new VBO");
-
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
         // AMD's dynamic allocation can reside in shared system memory. Static
         // describes repeated GPU reads; subrange updates/copies remain legal.
-        glBufferData(GL_ARRAY_BUFFER, sizeBytes, GL_STATIC_DRAW);
+        int vbo=GpuBufferBudget.create(GpuMemoryLedger.Kind.NATIVE_VERTEX,GL_ARRAY_BUFFER,sizeBytes,GL_STATIC_DRAW);
         glBindBuffer(GL_ARRAY_BUFFER, GL_ZERO);
-
-        if (checkGLError()) {
-            glDeleteBuffers(vbo);
-            throw new Exception("Failed to allocate " + sizeBytes + " bytes for new VBO");
-        }
-
+        if(vbo==0)throw new GpuBufferBudget.DeferredAllocation(sizeBytes);
         return vbo;
     }
 
@@ -486,24 +486,23 @@ public class GPUMemoryManager {
         return newBuf;
     }
 
-    private static void prepareCopyBuffer(long requiredSizeBytes) {
+    private static boolean prepareCopyBuffer(long requiredSizeBytes) {
         if (copyBufferSize >= requiredSizeBytes)
-            return;
-
-        if (copyBuffer == GL_ZERO)
-            copyBuffer = glGenBuffers();
-        copyBufferSize = next16Megabyte(requiredSizeBytes);
-
-        glBindBuffer(GL_COPY_WRITE_BUFFER, copyBuffer);
-        glBufferData(GL_COPY_WRITE_BUFFER, copyBufferSize, GL_DYNAMIC_COPY);
+            return true;
+        long target=next16Megabyte(requiredSizeBytes);
+        int next=GpuBufferBudget.create(GpuMemoryLedger.Kind.NATIVE_COPY,GL_COPY_WRITE_BUFFER,target,GL_DYNAMIC_COPY);
+        if(next==0)return false;
+        GpuBufferBudget.retire(GpuMemoryLedger.Kind.NATIVE_COPY,copyBuffer,copyBufferSize);
+        copyBuffer=next;copyBufferSize=target;
         glBindBuffer(GL_COPY_WRITE_BUFFER, GL_ZERO);
+        return true;
     }
 
     private static void destroyCopyBuffer() {
         if (copyBuffer == GL_ZERO)
             return;
 
-        glDeleteBuffers(copyBuffer);
+        GpuBufferBudget.retire(GpuMemoryLedger.Kind.NATIVE_COPY,copyBuffer,copyBufferSize);
         copyBuffer = GL_ZERO;
         copyBufferSize = 0;
     }

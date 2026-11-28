@@ -1,0 +1,75 @@
+#version 430
+// Reproduce the legacy CPU octave order, coordinate wrapping and vertical gradient reuse.
+layout(local_size_x=64) in;
+// XYZ are the seeded offsets. W is the unscaled horizontal stride for the octave's group.
+struct Octave { dvec4 offset; int permutation[512]; };
+layout(std430,binding=0) readonly buffer Models { Octave octaves[]; };
+// World noise origin X/Z, followed by the local lattice offsets X/Z.
+layout(std430,binding=1) readonly buffer Inputs { ivec4 columns[]; };
+layout(std430,binding=2) writeonly buffer Outputs { double outputNoise[]; };
+uniform int columnCount;
+
+double fade(double v){precise double a=v*v*v;precise double b=v*(v*6.0LF-15.0LF)+10.0LF;precise double r=a*b;return r;}
+double lerp(double t,double a,double b){precise double r=a+t*(b-a);return r;}
+double grad(int hash,double x,double y,double z){
+    int h=hash&15;double a=h<8?x:y;double b=h<4?y:(h==12||h==14?x:z);
+    precise double r=((h&1)==0?a:-a)+((h&2)==0?b:-b);return r;
+}
+double grad2(int hash,double x,double z){
+    int h=hash&15;precise double a=double(1-((h&8)>>3))*x;double b=h<4?0.0LF:(h==12||h==14?x:z);
+    precise double r=((h&1)==0?a:-a)+((h&2)==0?b:-b);return r;
+}
+double wrap(double value){
+    double whole=floor(value);precise double fraction=value-whole;
+    precise double remainder=whole-trunc(whole/16777216.0LF)*16777216.0LF;
+    precise double r=fraction+remainder;return r;
+}
+int p(int octave,int index){return octaves[octave].permutation[index];}
+void main(){
+    int column=int(gl_GlobalInvocationID.x);if(column>=columnCount)return;
+    // A workgroup evaluates one octave group. The depth group has a shorter inner loop.
+    int group=int(gl_WorkGroupID.y);
+    bool depth=group==3;
+    ivec4 location=columns[column];
+    int outputStart=column*52+(depth?51:group*17);
+    int first=depth?40:group*16,count=group==2?8:16;
+    precise double sum2=0.0LF;
+    precise double sum[17];for(int y=0;y<17;++y)sum[y]=0.0LF;
+    precise double frequency=1.0LF;
+    precise double inverse=1.0LF;
+    for(int o=first;o<first+count;++o){
+        dvec4 offset=octaves[o].offset;
+        precise double bx=double(location.x)*frequency*offset.w;
+        precise double bz=double(location.y)*frequency*offset.w;
+        precise double sx=offset.w*frequency,sy=group==2?sx*0.5LF:sx;
+        precise double x=wrap(bx)+double(location.z)*sx+offset.x;
+        precise double z=wrap(bz)+double(location.w)*sx+offset.z;
+        int fx=int(floor(x)),fz=int(floor(z)),ix=fx&255,iz=fz&255;
+        x=x-double(fx);z=z-double(fz);double tx=fade(x),tz=fade(z);
+        if(depth){
+            int a=p(o,p(o,ix))+iz,b=p(o,p(o,ix+1))+iz;
+            precise double low=lerp(tx,grad2(p(o,a),x,z),grad(p(o,b),x-1.0LF,0.0LF,z));
+            precise double high=lerp(tx,grad(p(o,a+1),x,0.0LF,z-1.0LF),grad(p(o,b+1),x-1.0LF,0.0LF,z-1.0LF));
+            sum2=sum2+lerp(tz,low,high)*inverse;
+        }else{
+            int previous=-1;precise double a=0.0LF,b=0.0LF,c=0.0LF,d=0.0LF;
+            for(int y=0;y<17;++y){
+                precise double fy=double(y)*sy+offset.y;
+                int iy0=int(floor(fy)),iy=iy0&255;fy=fy-double(iy0);double ty=fade(fy);
+                if(y==0||iy!=previous){
+                    previous=iy;int aa=p(o,ix)+iy,bb=p(o,ix+1)+iy;
+                    int a0=p(o,aa)+iz,a1=p(o,aa+1)+iz,b0=p(o,bb)+iz,b1=p(o,bb+1)+iz;
+                    a=lerp(tx,grad(p(o,a0),x,fy,z),grad(p(o,b0),x-1.0LF,fy,z));
+                    b=lerp(tx,grad(p(o,a1),x,fy-1.0LF,z),grad(p(o,b1),x-1.0LF,fy-1.0LF,z));
+                    c=lerp(tx,grad(p(o,a0+1),x,fy,z-1.0LF),grad(p(o,b0+1),x-1.0LF,fy,z-1.0LF));
+                    d=lerp(tx,grad(p(o,a1+1),x,fy-1.0LF,z-1.0LF),grad(p(o,b1+1),x-1.0LF,fy-1.0LF,z-1.0LF));
+                }
+                sum[y]=sum[y]+lerp(tz,lerp(ty,a,b),lerp(ty,c,d))*inverse;
+            }
+        }
+        frequency=frequency*0.5LF;
+        inverse=inverse*2.0LF;
+    }
+    if(depth)outputNoise[outputStart]=sum2;
+    else for(int y=0;y<17;++y)outputNoise[outputStart+y]=sum[y];
+}

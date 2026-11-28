@@ -6,6 +6,7 @@ package makamys.neodymium.lod;
 import net.minecraft.src.Block;
 import net.minecraft.src.BlockLog;
 import net.minecraft.src.Chunk;
+import net.minecraft.src.EnumSkyBlock;
 import net.minecraft.src.Material;
 import net.minecraft.src.NBTTagCompound;
 import net.minecraft.src.NBTTagList;
@@ -13,6 +14,7 @@ import net.minecraft.src.NBTTagList;
 /** Extracts {@link LodSample}s from loaded chunks, saved chunk NBT, or raw generator output. */
 public final class LodSampler {
     private static final int DETACHED_AIR_GAP = 24;
+    private static final int MIN_EXPOSED_SKYLIGHT = 8;
     private LodSampler() {}
 
     /** Block access for one column: id and metadata at a height. */
@@ -20,6 +22,8 @@ public final class LodSampler {
         int id(int y);
 
         int meta(int y);
+
+        default int skyLight(int y) { return 0; }
     }
 
     /** Whether a block counts as the visible surface of a column (as seen from far away). */
@@ -153,21 +157,35 @@ public final class LodSampler {
         return id << 4 | visibleMeta(id, col.meta(y));
     }
 
-    /** Split at a substantial vertical air gap beneath a solid surface. Leave small caves and
-     * ordinary tree crowns to the existing terrain and vegetation sampling paths. */
+    private static boolean isBuiltRoof(int id) {
+        Block block = Block.blocksList[id];
+        return block == Block.planks || block == Block.brick || block == Block.stoneBrick
+                || block == Block.cobblestone;
+    }
+
+    /** A tall gap can separate terrain layers everywhere. In saved or live terrain, skylight
+     * under an overhang or a constructed underside can also identify a short exposed gap. */
     private static void scanFull(LodSample sample, int i, Column col, int top, LodVegetation.Builder detail) {
         int roof = -1, base = -1, roofId = 0, baseId = 0;
         int groundTop = top;
+        boolean authoritative = sample.source != LodSample.SOURCE_GENERATED;
         for (int y = top; y >= 0; --y) {
             int id = col.id(y);
             if (isSurface(id)) {
-                if (roof < 0 && !isTree(id) && !Block.blocksList[id].blockMaterial.isLiquid()) {
+                if (roof < 0 && !isTree(id)) {
+                    // The exposed water/ice surface must survive a sealed cave
+                    // beneath its floor. That buried ceiling is not an exposed
+                    // bridge; detaching it would sample away the entire ocean.
+                    Material material=Block.blocksList[id].blockMaterial;
+                    if(material.isLiquid()||material==Material.ice)break;
                     roof = y;
                     roofId = id;
                 }
                 base = y;
                 baseId = id;
-            } else if (roof >= 0 && base - y >= DETACHED_AIR_GAP) {
+            } else if (roof >= 0 && (base - y >= DETACHED_AIR_GAP
+                    || authoritative && id == 0 && y == base - 1
+                        && (isBuiltRoof(baseId) || col.skyLight(y) >= MIN_EXPOSED_SKYLIGHT))) {
                 sample.detached[i] = DetachedSurface.pack(base, roof + 1, state(col, roof, roofId),
                         state(col, base, baseId), sample.biome[i] & 255);
                 groundTop = y;
@@ -194,6 +212,7 @@ public final class LodSampler {
                 Column column=new Column() {
                     public int id(int y) { return chunk.getBlockID(fx, y, fz); }
                     public int meta(int y) { return chunk.getBlockMetadata(fx, y, fz); }
+                    public int skyLight(int y) { return chunk.getSavedLightValue(EnumSkyBlock.Sky, fx, y, fz); }
                 };
                 s.biome[i] = biomes != null && biomes.length == 256 ? biomes[i] : 0;
                 scanFull(s, i, column, top, vegetation);
@@ -242,6 +261,7 @@ public final class LodSampler {
         byte[][] blocks = new byte[16][];
         byte[][] add = new byte[16][];
         byte[][] data = new byte[16][];
+        byte[][] sky = new byte[16][];
         int maxSection = -1;
         for (int k = 0; k < sections.tagCount(); k++) {
             NBTTagCompound sec = (NBTTagCompound) sections.tagAt(k);
@@ -252,6 +272,7 @@ public final class LodSampler {
             if (sec.hasKey("Add"))
                 add[y] = sec.getByteArray("Add");
             data[y] = sec.getByteArray("Data");
+            sky[y] = sec.getByteArray("SkyLight");
             if (blocks[y] != null && blocks[y].length == 4096)
                 maxSection = Math.max(maxSection, y);
         }
@@ -277,6 +298,11 @@ public final class LodSampler {
                     public int meta(int y) {
                         byte[] d = data[y >> 4];
                         return d != null ? nibble(d, (y & 15) << 8 | col) : 0;
+                    }
+
+                    public int skyLight(int y) {
+                        byte[] light = sky[y >> 4];
+                        return light != null && light.length == 2048 ? nibble(light, (y & 15) << 8 | col) : 0;
                     }
                 };
                 s.biome[i] = biomes != null && biomes.length == 256 ? biomes[i] : 0;

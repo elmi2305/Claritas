@@ -13,9 +13,31 @@ public final class LodSample {
     public static final int SOURCE_CLIENT = 0;
     public static final int SOURCE_DISK = 1;
     public static final int SOURCE_GENERATED = 2;
+    public static final int SOURCE_SERVER = 3;
 
-    public final int chunkX, chunkZ;
+    public int chunkX, chunkZ;
     public final int source;
+    private boolean pooled;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<LodSample> SPARES=new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger SPARE_COUNT=new java.util.concurrent.atomic.AtomicInteger();
+    public static final java.util.concurrent.atomic.AtomicLong reused=new java.util.concurrent.atomic.AtomicLong();
+
+    /** Exclusive worker ownership until publication; returned only after client application. */
+    public static LodSample borrowSparse(int x,int z) {
+        LodSample sample=SPARES.poll();
+        if(sample==null)sample=new LodSample(x,z,SOURCE_GENERATED);
+        else {SPARE_COUNT.decrementAndGet();reused.incrementAndGet();}
+        sample.chunkX=x;sample.chunkZ=z;sample.minLevel=0;sample.vegetation=null;sample.pooled=true;
+        java.util.Arrays.fill(sample.trunk,(byte)0);java.util.Arrays.fill(sample.detached,0L);
+        return sample;
+    }
+
+    public static void recycle(LodSample sample) {
+        if(sample==null || !sample.pooled)return;
+        sample.pooled=false;
+        int count=SPARE_COUNT.incrementAndGet();
+        if(count<=512)SPARES.add(sample);else SPARE_COUNT.decrementAndGet();
+    }
     /** Minimum supported cell level for intentionally sparse, distant density samples. */
     public int minLevel;
     public LodVegetation vegetation;
@@ -41,6 +63,17 @@ public final class LodSample {
     public final byte[] groundMeta = new byte[256];
     /** 1 where a tree trunk (log) stands under the crown. */
     public final byte[] trunk = new byte[256];
+
+    /** Exact raw-column equality after decoration; only useful for coarse samples. */
+    boolean uniformSurface(){
+        if(trunk[0]!=0||detached[0]!=0)return false;
+        for(int i=1;i<256;++i)if(height[i]!=height[0]||block[i]!=block[0]||meta[i]!=meta[0]
+                ||sideBlock[i]!=sideBlock[0]||sideMeta[i]!=sideMeta[0]||biome[i]!=biome[0]
+                ||depth[i]!=depth[0]||floorBlock[i]!=floorBlock[0]||floorMeta[i]!=floorMeta[0]
+                ||groundHeight[i]!=groundHeight[0]||groundBlock[i]!=groundBlock[0]||groundMeta[i]!=groundMeta[0]
+                ||trunk[i]!=0||detached[i]!=0)return false;
+        return true;
+    }
 
     public LodSample(int chunkX, int chunkZ, int source) {
         this.chunkX = chunkX;

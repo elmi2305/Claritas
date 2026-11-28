@@ -1,6 +1,7 @@
 package makamys.neodymium.mixin.lod;
 
 import makamys.neodymium.lod.LodHooks;
+import makamys.neodymium.lod.LodDensityNoise;
 import net.minecraft.src.*;
 import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.*;
@@ -11,11 +12,15 @@ public abstract class ChunkGeneratorMixin implements LodHooks.Generator {
     @Shadow private double[] noiseArray, stoneNoise;
     @Shadow private BiomeGenBase[] biomesForGeneration;
     @Shadow private NoiseGeneratorOctaves noiseGen4;
+    @Shadow private NoiseGeneratorOctaves noiseGen1,noiseGen2,noiseGen3;
+    @Shadow public NoiseGeneratorOctaves noiseGen6;
     @Shadow private java.util.Random rand;
     @Shadow protected abstract double[] initializeNoiseField(double[] data,int x,int y,int z,int w,int h,int d);
     @Unique private WorldChunkManager lodBiomeManager;
     @Unique private final double[] lodDensityColumn = new double[17];
     @Unique private BiomeGenBase[] lodPointBiome;
+    @Unique private makamys.neodymium.lod.LodNoiseModel lodGpuModel;
+    @Unique private LodDensityNoise[] lodDensityFields;
 
     @ModifyVariable(method = "initializeNoiseField", at = @At("HEAD"), argsOnly = true)
     private double[] claritas$resize(double[] input, double[] unused, int x, int y, int z, int width, int height, int depth) {
@@ -25,9 +30,39 @@ public abstract class ChunkGeneratorMixin implements LodHooks.Generator {
     public void setLodBiomeManager(WorldChunkManager manager) { lodBiomeManager = manager; }
     public void setLodSeed(long seed) { rand.setSeed(seed); }
 
+    @Redirect(method = "initializeNoiseField", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/src/NoiseGeneratorOctaves;generateNoiseOctaves([DIIIIIIDDD)[D"))
+    private double[] claritas$isolatedDensityField(NoiseGeneratorOctaves noise, double[] values, int x, int y, int z,
+            int width, int height, int depth, double scaleX, double scaleY, double scaleZ) {
+        // Only the renderer's isolated seed generator owns reusable field state.
+        int slot = noise == noiseGen1 ? 0 : noise == noiseGen2 ? 1 : noise == noiseGen3 ? 2 : -1;
+        if (lodBiomeManager != null && slot >= 0 && y == 0 && width == 5 && height == 17 && depth == 5
+                && scaleX == scaleZ) {
+            if (lodDensityFields == null) lodDensityFields = new LodDensityNoise[3];
+            LodDensityNoise field = lodDensityFields[slot];
+            if (field == null) {
+                field = new LodDensityNoise(noise, scaleX, scaleY);
+                lodDensityFields[slot] = field;
+            }
+            return field.fill(values, x, z);
+        }
+        return noise.generateNoiseOctaves(values, x, y, z, width, height, depth, scaleX, scaleY, scaleZ);
+    }
+
+    @Redirect(method = "generateTerrain", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/src/World;getWorldChunkManager()Lnet/minecraft/src/WorldChunkManager;"))
+    private WorldChunkManager claritas$terrainBiomes(World world) {
+        return lodBiomeManager != null ? lodBiomeManager : world.getWorldChunkManager();
+    }
+
+    public makamys.neodymium.lod.LodSparseTerrain prepareLodSparseTerrain(int cx,int cz,int level,long seed){
+        if(lodGpuModel==null)lodGpuModel=new makamys.neodymium.lod.LodNoiseModel(noiseGen1,noiseGen2,noiseGen3,noiseGen6,seed);
+        return new makamys.neodymium.lod.LodSparseTerrain(lodBiomeManager!=null?lodBiomeManager:worldObj.getWorldChunkManager(),lodGpuModel,cx,cz,level);
+    }
+
     public makamys.neodymium.lod.LodSample sampleLodSparseSurface(int cx,int cz,int level) {
         WorldChunkManager manager=lodBiomeManager!=null?lodBiomeManager:worldObj.getWorldChunkManager();
-        makamys.neodymium.lod.LodSample s=new makamys.neodymium.lod.LodSample(cx,cz,makamys.neodymium.lod.LodSample.SOURCE_GENERATED);
+        makamys.neodymium.lod.LodSample s=makamys.neodymium.lod.LodSample.borrowSparse(cx,cz);
         s.minLevel=level;
         int step=1<<level;
         if(level==2){

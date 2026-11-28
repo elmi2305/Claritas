@@ -103,6 +103,18 @@ public class FrustumHelper {
         return true;
     }
 
+    /** Shared containing-box classification from upstream Neodymium 0.5.1
+     * (cbc1b83609fbc3ae25ae370d05eb0003e4c43aa1). Boundary boxes use their own test. */
+    public int classifyAABB(double minX,double minY,double minZ,double maxX,double maxY,double maxZ,float margin){
+        boolean inside=true;
+        for(Plane plane:planes){
+            boolean px=plane.a>=0,py=plane.b>=0,pz=plane.c>=0;
+            if(plane.distance(px?maxX:minX,py?maxY:minY,pz?maxZ:minZ)<-margin)return -1;
+            inside&=plane.distance(px?minX:maxX,py?minY:maxY,pz?minZ:maxZ)>margin;
+        }
+        return inside?1:0;
+    }
+
     /**
      * Test if a sphere intersects or is inside the frustum
      * @param centerX sphere center X

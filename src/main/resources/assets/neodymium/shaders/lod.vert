@@ -1,8 +1,12 @@
 #version 140
 in vec3 aPos;
 in vec4 aColor;
+#ifdef PACKED_MATERIALS
+uniform usamplerBuffer quadMaterials;
+#else
 in vec4 aAux;
 in uint aInfo;
+#endif
 
 uniform mat4 modelView;
 uniform mat4 proj;
@@ -30,8 +34,16 @@ void main()
         worldRay=eyeToWorld*(ray.xyz/ray.w);
         return;
     }
-    bool water = (aInfo & (1u << 18)) != 0u;
-    bool special = (aInfo & (1u << 19)) != 0u;
+#ifdef PACKED_MATERIALS
+    uvec2 material=texelFetch(quadMaterials,gl_VertexID/4).rg;
+    uint info=material.y, bits=material.x;
+    vec4 aux=vec4(bits&255u,(bits>>8)&255u,(bits>>16)&255u,bits>>24)/255.0;
+#else
+    uint info=aInfo;
+    vec4 aux=aAux;
+#endif
+    bool water = (info & (1u << 18)) != 0u;
+    bool special = (info & (1u << 19)) != 0u;
     APos = aPos;
     // Source water meets the native surface at the same height. Ice stays solid.
     if(water && special) APos.y += waterYOffset;
@@ -41,10 +53,10 @@ void main()
     ViewDepth = -view.z;
     vec3 illumination=skyLight;
     if(!water && special)
-        illumination=texture(lightmap,vec2(0.5/16.0,(aAux.a*15.0+0.5)/16.0)).rgb;
+        illumination=texture(lightmap,vec2(0.5/16.0,(aux.a*15.0+0.5)/16.0)).rgb;
     Color = vec4(aColor.rgb * illumination, 1.0);
-    Aux = aAux;
+    Aux = aux;
     if(water)
-        Aux.rgb *= texture(lightmap,vec2(0.5/16.0,(aAux.a*15.0+0.5)/16.0)).rgb;
-    Info = aInfo;
+        Aux.rgb *= texture(lightmap,vec2(0.5/16.0,(aux.a*15.0+0.5)/16.0)).rgb;
+    Info = info;
 }

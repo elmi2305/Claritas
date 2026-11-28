@@ -179,7 +179,6 @@ public class ChunkMesh extends Mesh {
         buffer = createBuffer(buf.data);
         bufferSize = buffer.limit();
         usedRAM.getAndAdd(bufferSize);
-
         buf.reset();
     }
 

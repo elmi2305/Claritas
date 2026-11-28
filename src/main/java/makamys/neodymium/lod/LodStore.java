@@ -4,7 +4,7 @@
 package makamys.neodymium.lod;
 
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -15,6 +15,10 @@ import static makamys.neodymium.lod.LodMath.*;
  * only.
  */
 public final class LodStore {
+    private static final int NEIGHBOR_BATCH_LIMIT = 64;
+    private final ArrayList<LodTile> pendingNeighborInvalidations = new ArrayList<>(NEIGHBOR_BATCH_LIMIT);
+    private boolean batchingNeighborInvalidations;
+    long neighborInvalidationSignals, neighborInvalidationPasses;
     public static final int REGION_LOADING = 0;
     public static final int REGION_LOADED = 1;
 
@@ -34,11 +38,14 @@ public final class LodStore {
         }
     }
 
-    public final HashMap<Long, LodTile> tiles = new HashMap<>();
-    public final HashMap<Long, Region> regions = new HashMap<>();
+    // These lookups run for every neighboring mesher cell. Primitive keys avoid
+    // allocating a boxed coordinate on each of millions of height queries.
+    public final LodLongMap<LodTile> tiles = new LodLongMap<>();
+    public final LodLongMap<Region> regions = new LodLongMap<>();
     /** Called when a region is created and needs to be loaded from disk (or marked loaded). */
     private final Consumer<Region> regionLoader;
     private final boolean flatFallback;
+    int maxLevel = MAX_LEVEL;
 
     // Scratch for sample pyramids (levels 0..4)
     private final short[][] pyrH = new short[5][];
@@ -146,11 +153,21 @@ public final class LodStore {
      */
     public void applySample(LodSample s, int[] colors, int[] aux, short[] top, short[] side, short[] ground, int[] groundColor,
                             int minLevel, long now) {
-        buildPyramid(s, colors, aux, top, side, ground, groundColor);
+        applySample(s,colors,aux,top,side,ground,groundColor,minLevel,now,false);
+    }
+
+    void applySample(LodSample s,int[] colors,int[] aux,short[] top,short[] side,short[] ground,int[] groundColor,
+                     int minLevel,long now,boolean uniform){
+        if(uniform&&minLevel>=4){
+            boolean known=s.height[0]>0;
+            pyrH[4][0]=known?s.height[0]:0;pyrC[4][0]=known?quantize(colors[0]):0;pyrA[4][0]=known?quantize(aux[0]):0;
+            pyrT[4][0]=known?top[0]:0;pyrS[4][0]=known?side[0]:0;pyrG[4][0]=known?(short)Math.min(s.height[0],ground[0]):0;
+            pyrGC[4][0]=known&&pyrG[4][0]<s.height[0]&&groundColor[0]!=0?quantize(groundColor[0]):0;pyrDetached[4][0]=0;pyrK[4][0]=0;
+        }else buildPyramid(s, colors, aux, top, side, ground, groundColor);
         int cx = s.chunkX, cz = s.chunkZ;
         int h4 = pyrH[4][0], c4 = pyrC[4][0];
         boolean hasSurface = h4 > 0 || pyrDetached[4][0] != 0;
-        int maxLevel = flatFallback ? FlatLodProfile.MAX_DETAIL_LEVEL : MAX_LEVEL;
+        int maxLevel = flatFallback ? FlatLodProfile.MAX_DETAIL_LEVEL : this.maxLevel;
         for (int level = Math.max(0, minLevel); level <= maxLevel; level++) {
             int tx = cx >> level, tz = cz >> level;
             LodTile t = getOrCreate(level, tx, tz, now);
@@ -170,7 +187,7 @@ public final class LodStore {
                         if (ph[k] <= 0 && pyrDetached[level][k] == 0 && s.vegetation == null && !flatFallback)
                             continue;
                         int ci = (b * n + j) * CELLS + (a * n + i);
-                        if (writeExact(t, ci, level, j * n + i)) {
+                        if (writeExact(t, ci, level, j * n + i, (byte) 0)) {
                             changedCells++;
                             if (isEdge(ci)) edgeCells++;
                         }
@@ -200,11 +217,13 @@ public final class LodStore {
                 int sub = level - 4;
                 int cj = (cz >> sub) & 15, cI = (cx >> sub) & 15;
                 int ci = cj * CELLS + cI;
-                int half = 1 << (sub - 1);
                 int mask = (1 << sub) - 1;
-                boolean center = (cx & mask) == half && (cz & mask) == half;
-                if (center) {
-                    if (writeExact(t, ci, 4, 0)) {
+                int offset = coarseSampleOffset(level), oldOffset = 1 << (sub - 1);
+                boolean center = (cx & mask) == offset && (cz & mask) == offset;
+                boolean legacy = !center && (t.flags[ci] & LodTile.LEGACY_CENTER) != 0
+                        && (cx & mask) == oldOffset && (cz & mask) == oldOffset;
+                if (center || legacy) {
+                    if (writeExact(t, ci, 4, 0, legacy ? LodTile.LEGACY_CENTER : (byte) 0)) {
                         changedCells++;
                         if (isEdge(ci)) edgeCells++;
                     }
@@ -240,8 +259,8 @@ public final class LodStore {
     }
 
     /** Writes pyramid entry {@code k} of level {@code pl} as exact data of cell {@code ci}. */
-    private boolean writeExact(LodTile t, int ci, int pl, int k) {
-        byte f = (byte) (LodTile.KNOWN | LodTile.CENTER | pyrK[pl][k]);
+    private boolean writeExact(LodTile t, int ci, int pl, int k, byte representative) {
+        byte f = (byte) (LodTile.KNOWN | LodTile.CENTER | pyrK[pl][k] | representative);
         int h = pyrH[pl][k], c = pyrC[pl][k], a = pyrA[pl][k];
         if (t.flags[ci] == f && t.height[ci] == h && t.color[ci] == c && t.aux[ci] == a
                 && t.topState[ci] == pyrT[pl][k] && t.sideState[ci] == pyrS[pl][k]
@@ -289,8 +308,37 @@ public final class LodStore {
             bumpNeighbors(t);
     }
 
-    /** Invalidates the meshes of tiles whose edge walls depend on this tile, at this and adjacent levels. */
+    void beginNeighborBatch() {
+        batchingNeighborInvalidations = true;
+    }
+
+    void endNeighborBatch() {
+        batchingNeighborInvalidations = false;
+        flushNeighborInvalidations();
+    }
+
+    private void flushNeighborInvalidations() {
+        for (LodTile tile : pendingNeighborInvalidations) {
+            tile.neighborInvalidationQueued = false;
+            invalidateNeighborMeshes(tile);
+        }
+        pendingNeighborInvalidations.clear();
+    }
+
+    /** Applies edge changes before the next mesh snapshot or upload. */
     void bumpNeighbors(LodTile t) {
+        ++neighborInvalidationSignals;
+        if (!batchingNeighborInvalidations) {
+            invalidateNeighborMeshes(t);
+        } else if (!t.neighborInvalidationQueued) {
+            t.neighborInvalidationQueued = true;
+            pendingNeighborInvalidations.add(t);
+            if (pendingNeighborInvalidations.size() == NEIGHBOR_BATCH_LIMIT) flushNeighborInvalidations();
+        }
+    }
+
+    private void invalidateNeighborMeshes(LodTile t) {
+        ++neighborInvalidationPasses;
         int L = t.level;
         bump(L, t.tx - 1, t.tz);
         bump(L, t.tx + 1, t.tz);
@@ -367,6 +415,7 @@ public final class LodStore {
      * averaged; the block states come from the highest child (what you'd see from afar).
      */
     private void buildPyramid(LodSample s, int[] colors, int[] aux, short[] top, short[] side, short[] ground, int[] groundColor) {
+        boolean uniform=true;
         for (int i = 0; i < 256; i++) {
             pyrG[0][i] = ground[i];
             pyrGC[0][i] = groundColor[i] != 0 ? quantize(groundColor[i]) : 0;
@@ -377,6 +426,22 @@ public final class LodStore {
             pyrT[0][i] = top[i];
             pyrS[0][i] = side[i];
             pyrK[0][i] = s.trunk[i] != 0 ? LodTile.TRUNK : 0;
+            if(i>0&&uniform)uniform=pyrH[0][i]==pyrH[0][0]&&pyrC[0][i]==pyrC[0][0]
+                    &&pyrA[0][i]==pyrA[0][0]&&pyrT[0][i]==pyrT[0][0]&&pyrS[0][i]==pyrS[0][0]
+                    &&pyrG[0][i]==pyrG[0][0]&&pyrGC[0][i]==pyrGC[0][0]
+                    &&pyrDetached[0][i]==pyrDetached[0][0]&&pyrK[0][i]==pyrK[0][0];
+        }
+        // Most distant ocean/plain samples are uniform. Their reduction is
+        // identical at every level; skip 85 repeated median/material reductions.
+        // Restrict this shortcut to a single opaque/water layer without trunks.
+        if(uniform&&pyrH[0][0]>0&&pyrK[0][0]==0&&pyrDetached[0][0]==0
+                &&pyrG[0][0]==pyrH[0][0]&&pyrGC[0][0]==0){
+            for(int l=1;l<=4;++l){
+                Arrays.fill(pyrH[l],pyrH[0][0]);Arrays.fill(pyrC[l],pyrC[0][0]);Arrays.fill(pyrA[l],pyrA[0][0]);
+                Arrays.fill(pyrT[l],pyrT[0][0]);Arrays.fill(pyrS[l],pyrS[0][0]);
+                Arrays.fill(pyrG[l],pyrG[0][0]);Arrays.fill(pyrGC[l],0);Arrays.fill(pyrDetached[l],0L);Arrays.fill(pyrK[l],(byte)0);
+            }
+            return;
         }
         // Trunks survive one reduction: a 2x2 cell with a trunk shows a 1-block trunk, or a full-width one
         // if most of it is trunk (the 2x2 trunks of huge jungle trees).
@@ -422,8 +487,9 @@ public final class LodStore {
                         }
                     }
                     int k = j * n + i;
-                    // Keep the top and underside from the same representative column.
-                    pyrDetached[l][k] = detachedCount == 0 ? 0
+                    // Retain single blocks at 2×2 detail. Beyond that, require support from at
+                    // least half the child cells so a lone block cannot fill a distant cell.
+                    pyrDetached[l][k] = detachedCount < (l == 1 ? 1 : 2) ? 0
                             : detachedChildren[upperMedian(detachedHeights, detachedCount)];
                     if (cnt == 0) {
                         h[k] = 0;
@@ -596,7 +662,7 @@ public final class LodStore {
     }
 
     public void clear(Consumer<LodTile> onRemove) {
-        for (LodTile t : tiles.values())
+        for (LodTile t : tiles.valueCollection())
             onRemove.accept(t);
         tiles.clear();
         regions.clear();

@@ -3,12 +3,35 @@
  * Adapted for Claritas. See COPYING.LGPL and COPYING.GPL. */
 package makamys.neodymium.lod;
 
+import java.util.Arrays;
+
 import static makamys.neodymium.lod.LodMath.CELL_COUNT;
 
 /** One LOD tile: a 16x16 grid of terrain cells at a single level. Owned by the client thread. */
 public final class LodTile {
+    LodFrustumCache frustumOwner;
+    long frustumRevision,frustumBoundsRevision;
+    boolean frustumVisible;
+    TerrainHorizon horizonQueryOwner;
+    long horizonQueryRevision,horizonQueryBoundsRevision;
+    boolean horizonQueryHidden;
+    boolean horizonQueryValid(TerrainHorizon horizon){return horizonQueryOwner==horizon&&horizonQueryRevision==horizon.revision()&&horizonQueryBoundsRevision==meshBoundsRevision;}
+    boolean hiddenByHorizon(TerrainHorizon horizon){
+        if(!horizonQueryValid(horizon)){
+            int size=LodMath.tileSizeBlocks(level);
+            double x=tx*(double)size,z=tz*(double)size,span=size,minY=meshMinY-2,maxY=meshMaxY+2;
+            if(gpuBounds!=null){
+                x=gpuAnchorX+(double)gpuBounds[0]-1;z=gpuAnchorZ+(double)gpuBounds[2]-1;
+                span=Math.max(gpuBounds[3]-gpuBounds[0],gpuBounds[5]-gpuBounds[2])+2;
+                minY=gpuBounds[1]-2;maxY=gpuBounds[4]+2;
+            }
+            horizonQueryHidden=horizon.hidden(x,z,span,minY,maxY);
+            horizonQueryOwner=horizon;horizonQueryRevision=horizon.revision();horizonQueryBoundsRevision=meshBoundsRevision;
+        }
+        return horizonQueryHidden;
+    }
     public static final byte KNOWN = 1;
-    /** For levels > 4: the cell value came from the chunk at the cell's center (authoritative). */
+    /** Exact data for this cell. At coarse levels it comes from one representative chunk. */
     public static final byte CENTER = 2;
     /** A tree trunk stands under the crown of this cell (fine levels only). */
     public static final byte TRUNK = 4;
@@ -17,6 +40,8 @@ public final class LodTile {
      * z1 (block offsets 0 or 1). Exact for 1-block trunks and the 2x2 trunks of huge jungle trees.
      */
     public static final int TRUNK_BOX_SHIFT = 3;
+    /** A retained cache entry sampled at the old midpoint, at levels 6 and above. */
+    static final byte LEGACY_CENTER = (byte) 0x80;
 
     public final int level, tx, tz;
     public final long key;
@@ -51,6 +76,7 @@ public final class LodTile {
     public int dataVersion;
     /** Incremented whenever anything the mesh depends on changes (own data or neighbor edges). */
     public int meshInputVersion;
+    boolean neighborInvalidationQueued;
     public int meshedVersion = -1;
     public boolean meshPending;
     public long lastMeshBuildMs;
@@ -58,15 +84,48 @@ public final class LodTile {
     public long lastUsedMs;
     /** Fully hidden by real chunk meshes this selection; not meshed or drawn. */
     public boolean covered;
+    /** Retain complete geometry already shown while a changed view prepares its replacement. */
+    boolean wasDrawn;
+    long retainedDetailStamp=Long.MIN_VALUE;
+    boolean retainedDetailAllowed;
+    boolean loadingDetailAllowed;
+    long nativeCoverageStamp;
+    boolean nativeCoverageValue;
+    double workPriority;
+    double selectionDistance;
+    boolean focus;
+    /** Published draw coverage in a row-major 4×4 grid across the tile. */
+    int drawCoverageMask=LodDrawSelection.FULL_DRAW_MASK;
+
+    boolean drawCoversChunk(int cx,int cz){
+        if(drawCoverageMask==LodDrawSelection.FULL_DRAW_MASK)return true;
+        int tileChunks=1<<level;
+        int x=(cx-(tx<<level))*4/tileChunks,z=(cz-(tz<<level))*4/tileChunks;
+        int chunkMask=level==0?LodDrawSelection.FULL_DRAW_MASK:level==1?0x33:1;
+        return ((drawCoverageMask >>> (x+4*z))&chunkMask)==chunkMask;
+    }
 
     // GPU state (managed by LodGpu)
     public int gpuFirstVertex = -1;
+    public int gpuPage = -1;
     public int gpuVertexCount;
+    int gpuResidentIndex = -1;
+    long drawBuildMeshStamp;
+    public int gpuAnchorX,gpuAnchorZ;
     public int gpuBytes;
     public int meshMinY, meshMaxY;
     public int[] gpuFaceCounts;
+    int gpuWaterVertices;
     public float[] gpuBounds;
     public long gpuLayoutRevision;
+    long meshBoundsRevision;
+
+    void publishMeshBounds(int anchorX,int anchorZ,int minY,int maxY,float[] bounds){
+        if(meshMinY!=minY||meshMaxY!=maxY||!Arrays.equals(gpuBounds,bounds)
+                ||bounds!=null&&(gpuAnchorX!=anchorX||gpuAnchorZ!=anchorZ))++meshBoundsRevision;
+        gpuAnchorX=anchorX;gpuAnchorZ=anchorZ;
+        meshMinY=minY;meshMaxY=maxY;gpuBounds=bounds;
+    }
 
     public LodTile(int level, int tx, int tz) {
         this.level = level;

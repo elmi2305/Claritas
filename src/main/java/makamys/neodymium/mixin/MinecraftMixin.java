@@ -90,6 +90,7 @@ public class MinecraftMixin {
     @Inject(method = "startGame", at= @At("RETURN"))
     private void startGameMixin(CallbackInfo ci) {
         Compat.init();
+        makamys.neodymium.lod.LodGpuNoise.prepare();
     }
 
 }

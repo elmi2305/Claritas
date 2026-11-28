@@ -43,10 +43,32 @@ import static org.lwjgl.opengl.GL30.glBindVertexArray;
 public class NeoRenderer {
 
     public boolean hasInited = false;
+    private final Set<Mesh> deferredNativeMeshes=new LinkedHashSet<>();
+    private long nextManagerAllocationNanos;
+    public int pendingGpuUploads(){return deferredNativeMeshes.size();}
+    public void appendPendingSections(makamys.neodymium.lod.LodPendingSections target){
+        for(Mesh mesh:deferredNativeMeshes)target.add(mesh.x,mesh.y,mesh.z);
+    }
+    public boolean hasPendingGpuColumnNear(int cx,int cz){
+        for(Mesh mesh:deferredNativeMeshes)
+            if(Math.abs((long)mesh.x-cx)<=1&&Math.abs((long)mesh.z-cz)<=1)return true;
+        return false;
+    }
+    public boolean hasPendingGpuColumnNear(int cx,int cz,int minY,int maxY){
+        return hasPendingGpuVolume(cx-1,cx+1,cz-1,cz+1,minY,maxY);
+    }
+    public boolean hasPendingGpuVolume(int minCx,int maxCx,int minCz,int maxCz,int minY,int maxY){
+        if(maxCx<minCx||maxCz<minCz||maxY<=minY)return true;
+        long low=(long)minY-1,high=(long)maxY+1;
+        for(Mesh mesh:deferredNativeMeshes){
+            long y=(long)mesh.y*16;
+            if(y+16>low&&y<high&&mesh.x>=minCx&&mesh.x<=maxCx&&mesh.z>=minCz&&mesh.z<=maxCz)return true;
+        }
+        return false;
+    }
     public boolean isFirstPass = true;
     public boolean destroyPending;
     public boolean reloadPending;
-    public int rendererSpeedup;
     public final boolean indexedTerrain=Config.optimize&&Config.indexedQuads
             &&(GLContext.getCapabilities().OpenGL43||GLContext.getCapabilities().GL_ARB_multi_draw_indirect);
 
@@ -105,7 +127,7 @@ public class NeoRenderer {
 
     private int renderedMeshesRender, renderedPolygonsRender;
     private int renderedMeshesShadow, renderedPolygonsShadow;
-    private long commandRevision, builtCommands=-1, builtVisibility=-1, statsVisibility=-1;
+    private long commandRevision, builtCommands=-1, builtVisibility=-1;
     private long commandBuilds,commandReuses;
     private double sortedEyeX=Double.NaN,sortedEyeY,sortedEyeZ;
     private int builtEyeX,builtEyeY,builtEyeZ;
@@ -170,9 +192,8 @@ public class NeoRenderer {
                 }
             }
 
-            if (isFirstPass && !Compat.keepRenderListLogic() && !Compat.isFalseTweaksModPresent()
-                    && (!Config.optimize||statsVisibility!=LodHooks.terrainRevision)) {
-                updateRenderGlobalStats();statsVisibility=LodHooks.terrainRevision;
+            if (isFirstPass && !Compat.keepRenderListLogic() && !Compat.isFalseTweaksModPresent()) {
+                updateRenderGlobalStats();
             }
 
             if(opaquePass && !isShadowPass ) {
@@ -211,6 +232,13 @@ public class NeoRenderer {
             Neodymium.fail("GPU upload failed");
             Minecraft.getMinecraft().renderGlobal.loadRenderers();
             return;
+        }
+        if(!deferredNativeMeshes.isEmpty()&&System.nanoTime()>=nextManagerAllocationNanos){
+            long deadline=System.nanoTime()+500_000L;
+            for(int attempts=0;attempts<4&&!deferredNativeMeshes.isEmpty()&&System.nanoTime()<deadline;++attempts){
+                Iterator<Mesh> pending=deferredNativeMeshes.iterator();Mesh mesh=pending.next();pending.remove();
+                uploadMeshToGPU(mesh);
+            }
         }
         if ((gcCounter++ & 3) == 0) {
             long now=System.currentTimeMillis();
@@ -386,12 +414,14 @@ public class NeoRenderer {
 
     public Map<String, Object> statistics() {
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("backend", "neodymium-0.4.1"); out.put("initialized", hasInited);
+        out.put("backend", "neodymium-" + VERSION); out.put("initialized", hasInited);
         out.put("renderedRanges", renderedMeshesRender); out.put("renderedTriangles", renderedPolygonsRender);
         out.put("cpuMeshBytes", ChunkMesh.usedRAM.get()); out.put("regions", loadedRegionsMap.size());
         out.put("nativeFaceMerging",false);
         out.put("terrainYOffset",terrainYOffset());
         out.put("gpuBuffers", mems.size()); out.put("faceCulling", Config.cullFaces);
+        out.put("trackedGpuMemory",GpuMemoryLedger.snapshot());
+        out.put("deferredGpuUploads",deferredNativeMeshes.size());
         out.put("gpuVertexCapacityBytes",mems.stream().mapToLong(GPUMemoryManager::allocatedVertexBytes).sum());
         out.put("gpuVertexUsedBytes",mems.stream().mapToLong(GPUMemoryManager::liveVertexBytes).sum());
         out.put("shortPositionBuffers",mems.stream().filter(m->m.shortPositions).count());
@@ -581,6 +611,7 @@ public class NeoRenderer {
         for (GPUMemoryManager mem : mems) mem.destroy();
         for (int i=0;i<4;++i) { glDeleteProgram(shaderProgramsFog[i]); glDeleteProgram(shaderProgramsNoFog[i]); }
         loadedRegionsMap.clear(); loadedRegionsList.clear(); memMap.clear(); mems.clear();
+        deferredNativeMeshes.clear();
         hasInited = false;
     }
 
@@ -682,16 +713,23 @@ public class NeoRenderer {
                     break;
             }
         if (!sent) {
+            if(System.nanoTime()<nextManagerAllocationNanos){deferredNativeMeshes.add(mesh);return;}
             try {
                 mem = initMemoryManager(mesh.pass, mesh.drawMode, mesh.verticesPerPolygon,mesh.shortPositions);
+            } catch (GpuBufferBudget.DeferredAllocation e) {
+                nextManagerAllocationNanos=System.nanoTime()+100_000_000L;
+                deferredNativeMeshes.add(mesh);return;
             } catch (Exception e) {
                 System.err.println("[Neodymium] Could not allocate GPU buffer: " + e.getMessage());
                 e.printStackTrace();
                 Neodymium.renderer.destroyPending = true;
                 return;
             }
-            mem.uploadMesh(mesh);
+            sent=mem.uploadMesh(mesh);
         }
+        if(!sent){deferredNativeMeshes.add(mesh);nextManagerAllocationNanos=System.nanoTime()+100_000_000L;return;}
+        deferredNativeMeshes.remove(mesh);
+        ++LodHooks.terrainRevision;
         NeoRegion region = getRegionContaining(mesh.x, mesh.z);
         region.getRenderData(mem).getSentMeshes().add(mesh);
         mesh.containingRegion = region;
@@ -708,6 +746,7 @@ public class NeoRenderer {
     }
 
     public void removeMesh(Mesh mesh) {
+        deferredNativeMeshes.remove(mesh);
         if (mesh == null) return;
         invalidateCommands();
 
@@ -740,7 +779,7 @@ public class NeoRenderer {
             var mem = mems.get(i);
             text.addAll(mem.debugText());
         }
-        if (rendererSpeedup > 0) {
+        if (makamys.neodymium.lod.LodLoading.turbo()) {
             text.add(EnumChatFormatting.YELLOW + "(!) Renderer speedup active");
         }
         if (hasIncompatibilities) {

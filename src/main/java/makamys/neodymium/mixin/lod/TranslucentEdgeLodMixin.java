@@ -2,7 +2,6 @@ package makamys.neodymium.mixin.lod;
 
 import makamys.neodymium.lod.LodManager;
 import net.minecraft.src.BlockBreakable;
-import net.minecraft.src.BlockFluid;
 import net.minecraft.src.IBlockAccess;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -10,11 +9,11 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * While LOD terrain is shown, don't render the sides of water, ice and glass towards chunks the client has
+ * While LOD terrain is shown, don't render the sides of ice and glass towards chunks the client has
  * no block data for (missing, or created but not filled yet). Vanilla draws them as a light wall at the
- * edge of the loaded area, right in front of the LOD terrain.
+ * edge of the loaded area, right in front of the LOD terrain. Fluids use FluidEdgeLodMixin.
  */
-@Mixin({BlockFluid.class, BlockBreakable.class})
+@Mixin(BlockBreakable.class)
 public class TranslucentEdgeLodMixin {
 
     @Inject(method = "shouldSideBeRendered", at = @At("HEAD"), cancellable = true)

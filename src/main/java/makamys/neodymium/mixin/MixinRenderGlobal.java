@@ -1,6 +1,7 @@
 package makamys.neodymium.mixin;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import makamys.neodymium.Neodymium;
 import makamys.neodymium.lod.*;
@@ -24,13 +25,87 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
     @Shadow public int renderersLoaded, renderersBeingClipped, renderersBeingRendered, renderersBeingOccluded, renderersSkippingRenderPass;
     @Shadow private List<WorldRenderer> worldRenderersToUpdate;
     @Unique private final double[] claritas$lastView = new double[27];
-    @Unique private long claritas$clipRevision = -1;
+    @Unique private final NativeClipQueue<WorldRenderer> claritas$dirtyClips=new NativeClipQueue<>();
+    @Unique private final NativeClipVolume claritas$clipVolume = new NativeClipVolume();
+    @Unique private boolean claritas$clipVolumeInitialized;
+    @Unique private int claritas$clipVolumeClass;
+    @Unique private long claritas$clipVolumeReuses;
+    @Unique private boolean claritas$fullClip=true;
+    @Unique private long claritas$clipFullPasses,claritas$clipDirtyVisits;
+    @Unique private long claritas$clipViewStamp;
+    @Unique private NativeSectionStats<WorldRenderer> claritas$sectionStats;
     @Unique private long claritas$viewRevision;
     @Unique private long claritas$submittedTerrain = -1, claritas$submittedView = -1;
     @Unique private final RenderList[][] claritas$cachedLists = new RenderList[4][4];
     @Unique private final int[] claritas$cachedCounts = new int[4];
     @Unique private int claritas$opaqueSkipped, claritas$opaqueClipped;
     @Unique private RenderList[] claritas$legacyLists;
+    @Unique private LodPendingSections claritas$pendingSections;
+    @Unique private int claritas$occlusionBatchDepth;
+    @Unique private long claritas$occlusionBatches,claritas$occlusionQueueVisits,claritas$indexedOcclusionQueries;
+    @Unique private long claritas$nativeRebuildCalls,claritas$nativeRebuiltSections,claritas$nativeBudgetYields,claritas$nativeRebuildMaxMicros;
+    @Unique private WorldRenderer[] claritas$rebuildCandidates;
+    @Unique private long[] claritas$rebuildPriorities;
+    @Unique private ArrayList<WorldRenderer> claritas$nearRebuilds;
+
+    @Override public void claritas$queueClip(WorldRenderer section){
+        if(claritas$dirtyClips!=null)claritas$dirtyClips.add(section);else claritas$fullClip=true;
+        if(claritas$sectionStats!=null)claritas$sectionStats.changed(section);
+    }
+
+    @Override public void claritas$beginOcclusionBatch(){
+        if(claritas$occlusionBatchDepth++!=0)return;
+        ++claritas$occlusionBatches;claritas$occlusionQueueVisits+=worldRenderersToUpdate.size();
+        if(claritas$pendingSections==null)claritas$pendingSections=new LodPendingSections();
+        claritas$pendingSections.clear();
+        for(WorldRenderer renderer:worldRenderersToUpdate)
+            if(renderer!=null&&renderer.needsUpdate)claritas$pendingSections.add(renderer.posX>>4,renderer.posY>>4,renderer.posZ>>4);
+        if(Neodymium.isActive())Neodymium.renderer.appendPendingSections(claritas$pendingSections);
+    }
+    @Override public void claritas$endOcclusionBatch(){
+        if(claritas$occlusionBatchDepth<=0)throw new IllegalStateException("No native occlusion batch");
+        --claritas$occlusionBatchDepth;
+    }
+
+    @Override
+    public boolean claritas$occlusionReady(){
+        if(Neodymium.isActive()&&Neodymium.renderer.pendingGpuUploads()!=0)return false;
+        // Occluder proofs use block data. Wait for the complete native snapshot,
+        // including off-screen sections, so a newly solid voxel cannot hide
+        // distant terrain before its enclosing native surface has been rebuilt.
+        for(WorldRenderer renderer:worldRenderersToUpdate)
+            if(renderer!=null&&renderer.needsUpdate)return false;
+        return true;
+    }
+
+    @Override
+    public boolean claritas$occlusionColumnReady(int cx,int cz){
+        // A neighboring new solid can remove this column's shared boundary
+        // face before the neighbor's replacement arrives. Require the complete
+        // adjacent ring, including off-screen sections and deferred uploads.
+        if(Neodymium.isActive()&&Neodymium.renderer.hasPendingGpuColumnNear(cx,cz))return false;
+        for(WorldRenderer renderer:worldRenderersToUpdate)
+            if(renderer!=null&&renderer.needsUpdate&&Math.abs((long)(renderer.posX>>4)-cx)<=1&&Math.abs((long)(renderer.posZ>>4)-cz)<=1)return false;
+        return true;
+    }
+
+    @Override
+    public boolean claritas$occlusionColumnReady(int cx,int cz,int minY,int maxY){
+        return claritas$occlusionVolumeReady(cx-1,cx+1,cz-1,cz+1,minY,maxY);
+    }
+
+    @Override
+    public boolean claritas$occlusionVolumeReady(int minCx,int maxCx,int minCz,int maxCz,int minY,int maxY){
+        if(maxCx<minCx||maxCz<minCz||maxY<=minY)return false;
+        if(claritas$occlusionBatchDepth>0){++claritas$indexedOcclusionQueries;return !claritas$pendingSections.blocked(minCx,maxCx,minCz,maxCz,minY,maxY);}
+        if(Neodymium.isActive()&&Neodymium.renderer.hasPendingGpuVolume(minCx,maxCx,minCz,maxCz,minY,maxY))return false;
+        long low=(long)minY-1,high=(long)maxY+1;
+        for(WorldRenderer renderer:worldRenderersToUpdate)
+            if(renderer!=null&&renderer.needsUpdate&&(long)renderer.posY+16>low&&renderer.posY<high
+                    &&(renderer.posX>>4)>=minCx&&(renderer.posX>>4)<=maxCx
+                    &&(renderer.posZ>>4)>=minCz&&(renderer.posZ>>4)<=maxCz)return false;
+        return true;
+    }
 
     @Inject(method = "renderSortedRenderers", at = @At("HEAD"), cancellable = true)
     private void claritas$submit(int start, int end, int pass, double partialTick, CallbackInfoReturnable<Integer> cir) {
@@ -111,9 +186,19 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
 
     @Inject(method = {"loadRenderers", "deleteAllDisplayLists"}, at = @At("HEAD"))
     private void claritas$reset(CallbackInfo ci) {
+        claritas$dirtyClips.clear();claritas$fullClip=true;
+        if(claritas$sectionStats!=null)claritas$sectionStats.clear();
         Neodymium.destroyRenderer();
         LodManager.onWorldChanged(null);
         ++LodHooks.terrainRevision;
+    }
+
+    @Inject(method={"loadRenderers","deleteAllDisplayLists"},at=@At("RETURN"))
+    private void claritas$resetClips(CallbackInfo ci){
+        // Teardown itself invokes section release hooks. Do not retain that old
+        // world through their notifications, even if no later frame is rendered.
+        claritas$dirtyClips.clear();claritas$fullClip=true;
+        if(claritas$sectionStats!=null)claritas$sectionStats.clear();
     }
 
     @Redirect(method = "sortAndRender", at = @At(value = "FIELD", target = "Lnet/minecraft/src/RenderGlobal;occlusionEnabled:Z", opcode = org.objectweb.asm.Opcodes.GETFIELD))
@@ -123,61 +208,123 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
 
     @Inject(method = "clipRenderersByFrustum", at = @At("HEAD"), cancellable = true)
     private void claritas$clip(ICamera camera, float partialTick, CallbackInfo ci) {
-        if (worldRenderers == null || !Neodymium.isActive() && mc.gameSettings.advancedOpengl) return;
-        boolean changed = !(camera instanceof LodHooks.Frustum frustum) || frustum.claritas$snapshot(claritas$lastView);
-        if (changed || claritas$clipRevision != LodHooks.terrainRevision) {
-            boolean membershipChanged = false;
-            for (WorldRenderer section : worldRenderers) {
-                if (section.skipAllRenderPasses()) continue;
-                boolean visible = section.isInFrustum;
-                section.updateInFrustum(camera);
-                membershipChanged |= visible != section.isInFrustum;
-            }
-            if (membershipChanged) ++claritas$viewRevision;
-            claritas$clipRevision = LodHooks.terrainRevision;
+        if(worldRenderers==null||!Neodymium.isActive()&&mc.gameSettings.advancedOpengl){
+            claritas$dirtyClips.clear();claritas$fullClip=true;return;
         }
+        boolean changed = !(camera instanceof LodHooks.Frustum frustum) || frustum.claritas$snapshot(claritas$lastView);
+        if(changed)++claritas$clipViewStamp;
+        boolean trackVolume = camera instanceof LodHooks.Frustum && Neodymium.isActive() && LodManager.nativeBeyondView();
+        if (!trackVolume) claritas$clipVolumeInitialized = false;
+        boolean reuseVolume = changed && claritas$clipVolumeInitialized && claritas$clipVolumeClass != 0
+                && claritas$clipVolume.classify(claritas$lastView) == claritas$clipVolumeClass;
+        boolean membershipChanged=false;
+        if(claritas$fullClip || changed && !reuseVolume){
+            ++claritas$clipFullPasses;
+            if (trackVolume) claritas$clipVolume.clear();
+            for (WorldRenderer section : worldRenderers) {
+                if (trackVolume) claritas$clipVolume.include(section.rendererBoundingBox);
+                membershipChanged|=claritas$clipSection(section,camera);
+            }
+            claritas$dirtyClips.clear();claritas$fullClip=false;
+            claritas$clipVolumeInitialized = trackVolume;
+        }else{
+            if (reuseVolume) ++claritas$clipVolumeReuses;
+            WorldRenderer section;
+            while((section=claritas$dirtyClips.poll())!=null){
+                // A relocation can extend the old enclosure. Test the changed
+                // section independently before using the enlarged bound next time.
+                if (claritas$clipVolumeInitialized) claritas$clipVolume.include(section.rendererBoundingBox);
+                ++claritas$clipDirtyVisits;membershipChanged|=claritas$clipSection(section,camera);
+            }
+        }
+        claritas$clipVolumeClass = claritas$clipVolumeInitialized ? claritas$clipVolume.classify(claritas$lastView) : 0;
+        if(membershipChanged)++claritas$viewRevision;
         ci.cancel();
+    }
+
+    @Unique private boolean claritas$clipSection(WorldRenderer section,ICamera camera){
+        if(section.skipAllRenderPasses())return false;
+        boolean visible=section.isInFrustum;
+        ((LodHooks.Section)section).claritas$clip(camera,claritas$clipViewStamp);
+        boolean changed=visible!=section.isInFrustum;
+        // The opaque statistics classify skipped sections independently of
+        // frustum membership. Rebuild notifications track changes to that pass.
+        if(changed&&!section.skipRenderPass[0]&&claritas$sectionStats!=null)
+            claritas$sectionStats.opaqueVisibilityChanged(section,section.isInFrustum);
+        return changed;
     }
 
     @Inject(method = "updateRenderers", at = @At("HEAD"), cancellable = true)
     private void claritas$rebuild(EntityLivingBase camera, boolean visibleOnly, CallbackInfoReturnable<Boolean> cir) {
         if (!Neodymium.isActive()) return;
-        if (LodManager.nativeBeyondView()) {
+        if (worldRenderersToUpdate.isEmpty() || LodManager.nativeBeyondView()) {
             cir.setReturnValue(true);
             return;
         }
-        RenderSorter sorter = new RenderSorter(camera);
-        WorldRenderer[] candidates = new WorldRenderer[8];
-        List<WorldRenderer> near = new ArrayList<>();
+        long allowance=LodManager.nativeRebuildAllowance();
+        if(allowance==0){++claritas$nativeBudgetYields;cir.setReturnValue(true);return;}
+        boolean frameAlreadyWorked=allowance<makamys.neodymium.lod.LodLoading.nativeBudget();
+        long rebuildStart=System.nanoTime(),deadline=rebuildStart+allowance;
+        if (claritas$rebuildCandidates == null) {
+            claritas$rebuildCandidates = new WorldRenderer[8];
+            claritas$rebuildPriorities = new long[8];
+            claritas$nearRebuilds = new ArrayList<>();
+        }
+        WorldRenderer[] candidates = claritas$rebuildCandidates;
+        long[] priorities = claritas$rebuildPriorities;
+        List<WorldRenderer> near = claritas$nearRebuilds;
+        int candidateCount = 0;
         int size = worldRenderersToUpdate.size();
         for (int i = 0; i < size; i++) {
             WorldRenderer section = worldRenderersToUpdate.get(i);
-            if (section == null || visibleOnly && !section.isInFrustum) continue;
-            if (visibleOnly || section.distanceToEntitySquared(camera) <= 256) {
-                near.add(section);
-                worldRenderersToUpdate.set(i, null);
-            } else {
-                int slot = 0;
-                while (slot < candidates.length && (candidates[slot] == null || sorter.doCompare(candidates[slot], section) <= 0)) ++slot;
-                if (--slot >= 0) {
-                    System.arraycopy(candidates, 1, candidates, 0, slot);
-                    candidates[slot] = section;
-                }
+            if (section == null || !section.needsUpdate) continue;
+            if (visibleOnly) {
+                if (section.isInFrustum) near.add(section);
+                continue;
             }
+            float distance = section.distanceToEntitySquared(camera);
+            if (distance <= 256) {
+                near.add(section);
+                continue;
+            }
+            // RenderSorter prefers in-frustum sections, then distance, then chunk index.
+            // The bits of a nonnegative float are ordered by magnitude.
+            long priority = (long)Float.floatToRawIntBits(distance) << 32 | Integer.toUnsignedLong(section.chunkIndex);
+            if (section.isInFrustum) priority |= Long.MIN_VALUE;
+            int slot = candidateCount;
+            if (slot == candidates.length) {
+                --slot;
+                if (priority >= priorities[slot]) continue;
+            } else {
+                ++candidateCount;
+            }
+            while (slot > 0 && priority < priorities[slot - 1]) {
+                candidates[slot] = candidates[slot - 1];
+                priorities[slot] = priorities[slot - 1];
+                --slot;
+            }
+            candidates[slot] = section;
+            priorities[slot] = priority;
         }
-        near.sort(sorter);
-        for (int i = near.size() - 1; i >= 0; --i) near.get(i).updateRenderer();
-        long deadline = System.nanoTime() + 750_000L;
+        if (near.size() > 1) near.sort(new RenderSorter(camera)::doCompare);
         int rebuilt = 0;
-        for (int i = candidates.length - 1; i >= 0; --i) {
-            WorldRenderer section = candidates[i];
-            if (section == null) continue;
-            if (rebuilt > 0 && (System.nanoTime() >= deadline || !section.isInFrustum)) break;
-            section.updateRenderer();
+        for (int i = near.size() - 1; i >= 0; --i) {
+            if((rebuilt>0||frameAlreadyWorked)&&System.nanoTime()>=deadline)break;
+            near.get(i).updateRenderer();++rebuilt;
+        }
+        for (int i = 0; i < candidateCount; ++i) {
+            if ((rebuilt>0||frameAlreadyWorked)&&System.nanoTime()>=deadline) break;
+            candidates[i].updateRenderer();
             ++rebuilt;
         }
+        near.clear();
+        Arrays.fill(candidates, 0, candidateCount, null);
         worldRenderersToUpdate.removeIf(section -> section == null || !section.needsUpdate);
-        cir.setReturnValue(worldRenderersToUpdate.isEmpty());
+        ++claritas$nativeRebuildCalls;claritas$nativeRebuiltSections+=rebuilt;
+        long rebuildEnd=System.nanoTime();claritas$nativeRebuildMaxMicros=Math.max(claritas$nativeRebuildMaxMicros,(rebuildEnd-rebuildStart)/1000);
+        LodManager.chargeNativeRebuild(rebuildEnd-rebuildStart);
+        if(!worldRenderersToUpdate.isEmpty()&&rebuildEnd>=deadline)++claritas$nativeBudgetYields;
+        cir.setReturnValue(worldRenderersToUpdate.isEmpty()||LodManager.nativeRebuildAllowance()==0);
     }
 
     // Extend the native sky geometry. Other mods can still replace the draw calls with their own sky.
@@ -199,14 +346,13 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
         return theWorld.getChunkFromChunkCoords(section.posX >> 4, section.posZ >> 4);
     }
 
-    public boolean claritas$drawableColumn(int cx, int cz, int minHeight, int maxHeight) {
+    public boolean claritas$drawableColumn(Chunk chunk) {
+        int cx = chunk.xPosition, cz = chunk.zPosition;
         int x = cx << 4, z = cz << 4;
         if (worldRenderers == null || x < minBlockX || x > maxBlockX || z < minBlockZ || z > maxBlockZ) return false;
-        Chunk chunk = theWorld.getChunkFromChunkCoords(cx, cz);
-        if (chunk.isEmpty()) return false;
         int ix = Math.floorMod(cx, renderChunksWide), iz = Math.floorMod(cz, renderChunksDeep);
-        int high = Math.min(255, Math.max(maxHeight, chunk.getTopFilledSegment() + 15)) >> 4;
-        for (int y = Math.max(0, minHeight - 16) >> 4; y <= high; ++y) {
+        int high = Math.min(255, chunk.getTopFilledSegment() + 15) >> 4;
+        for (int y = 0; y <= high; ++y) {
             WorldRenderer section = worldRenderers[(iz * renderChunksTall + y) * renderChunksWide + ix];
             if (section.posX != x || section.posZ != z || !((LodHooks.Section) section).claritas$drawable(chunk)) return false;
         }
@@ -214,12 +360,10 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
     }
 
     public void claritas$updateStats() {
-        renderersLoaded = sortedWorldRenderers.length;
-        renderersBeingRendered = renderersBeingClipped = renderersBeingOccluded = renderersSkippingRenderPass = 0;
-        for (WorldRenderer section : sortedWorldRenderers) {
-            if (section.skipRenderPass[0]) ++renderersSkippingRenderPass;
-            else if (!section.isInFrustum) ++renderersBeingClipped;
-            else ++renderersBeingRendered;
-        }
+        if(claritas$sectionStats==null)claritas$sectionStats=new NativeSectionStats<>();
+        claritas$sectionStats.refresh(sortedWorldRenderers,section->section.skipRenderPass[0]?0:!section.isInFrustum?1:2);
+        renderersLoaded=claritas$sectionStats.loaded();renderersBeingOccluded=0;
+        renderersSkippingRenderPass=claritas$sectionStats.count(0);
+        renderersBeingClipped=claritas$sectionStats.count(1);renderersBeingRendered=claritas$sectionStats.count(2);
     }
 }

@@ -6,6 +6,9 @@ in vec3 APos;
 in float ViewDepth;
 in vec3 worldRay;
 uniform bool background;
+// During refinement a coarse parent fills only the children that still lack coverage.
+uniform int fallbackMask;
+uniform vec3 fallbackRect; // parent x/z origin and mask cell size, relative to the GPU origin
 
 uniform vec4 fogColor;
 uniform vec2 fogStartEnd;
@@ -24,6 +27,8 @@ uniform float realFar;
 // The block texture atlas, and per icon: rect (row 0), effective average (row 1), opaque average (row 2).
 uniform sampler2D atlas;
 uniform sampler2D icons;
+uniform bool waterSurfacePass;
+uniform sampler2D opaqueDepth;
 uniform vec3 renderOffset;
 
 out vec4 FragColor;
@@ -72,13 +77,25 @@ void main()
         return;
     }
     bool water = (Info & (1u << 18)) != 0u;
+    bool floorBackdrop = !water && (Info & (1u << 21)) != 0u;
     // Texture coordinates and their derivatives first (derivatives must not be taken after a discard).
     uint axis = (Info >> 16) & 3u;
     vec2 p = axis == 0u ? APos.xz : (axis == 1u ? vec2(APos.z, -APos.y) : vec2(APos.x, -APos.y));
     vec2 gx = dFdx(p), gy = dFdy(p);
+    if(fallbackMask!=65535){
+        ivec2 q=ivec2(clamp(floor((APos.xz-fallbackRect.xy)/fallbackRect.z),vec2(0.0),vec2(3.0)));
+        if((fallbackMask & (1 << (q.x+q.y*4)))==0)discard;
+    }
     ivec2 chunk = ivec2(floor(APos.xz / 16.0)) + anchorChunk;
     ivec2 d = abs(chunk - camChunk);
     bool masked = max(d.x, d.y) < 120 && ViewDepth < realFar && texelFetch(mask, chunk & 255, 0).r > 0.5;
+    // Native water receives a floor at its real depth, never a soil sheet at its surface.
+    // A ray through native water can reach a bed beyond the native mask. Keep
+    // that bed; outside native water the opaque LOD surface hides it naturally.
+    // When the opaque pass missed (e.g. a grazing ray into a tile still
+    // loading), supply the sampled bed color behind the native water.
+    bool hasBackdrop = waterSurfacePass && texelFetch(opaqueDepth,ivec2(gl_FragCoord.xy),0).r < 1.0;
+    if(masked && !floorBackdrop && (!waterSurfacePass || hasBackdrop))discard;
 
     vec3 rel = APos + renderOffset;
     vec2 horizontal=abs(rel.xz);
@@ -94,7 +111,7 @@ void main()
     }else w=max(w,1.0-smoothstep(336.0,480.0,distanceFromCenter));
     vec3 floorColor=Aux.rgb;
     int floorIcon=int(Info >> 20);
-    if(water && axis==0u && floorIcon>0){
+    if(water && !hasBackdrop && axis==0u && floorIcon>0){
         vec4 r=texelFetch(icons,ivec2(floorIcon,0),0);
         vec3 avg=texelFetch(icons,ivec2(floorIcon,1),0).rgb;
         vec2 span=r.zw-r.xy;
@@ -102,15 +119,9 @@ void main()
         floorColor*=mix(vec3(1.0),clamp(tex/max(avg,vec3(0.03)),0.0,2.0),w);
     }
     vec3 col;
-    if (masked) {
-        // Real terrain is drawn here (this frame), so the LOD terrain isn't. Only under water keep the
-        // lit sea floor: the real translucent water is blended over it, and the real sea floor is often
-        // not drawn (sections behind the water surface get occlusion culled).
-        if (!water || axis != 0u)
-            discard;
-        col = floorColor;
-    } else {
-        col = Color.rgb;
+    float opacity=1.0;
+    {
+        col = masked && water ? floorColor : Color.rgb;
         int icon = int(Info & 0xFFFFu);
         if (icon > 0) {
             // The real block texture, applied as detail on top of the averaged color.
@@ -123,7 +134,11 @@ void main()
                 vec4 tex = textureGrad(atlas, rect.xy + fract(p) * size, gx * size, gy * size);
                 vec3 surface = Color.rgb * mix(vec3(1.0),tex.rgb/max(avg.rgb,vec3(0.03)),w);
                 float alpha = mix(avg.a,tex.a,w);
-                col = surface*alpha+floorColor*(1.0-alpha);
+                if(masked)col=floorColor;
+                else if(hasBackdrop){
+                    col=surface;
+                    opacity=alpha;
+                }else col = surface*alpha+floorColor*(1.0-alpha);
             } else if (w > 0.0) {
                 vec4 rect = texelFetch(icons, ivec2(icon, 0), 0);
                 vec3 eff = texelFetch(icons, ivec2(icon, 1), 0).rgb;
@@ -152,5 +167,5 @@ void main()
             }
         }
     }
-    FragColor = vec4(mix(fogColor.rgb, col, terrainFog(rel)), 1.0);
+    FragColor = vec4(mix(fogColor.rgb, col, terrainFog(rel)), opacity);
 }

@@ -1,0 +1,13 @@
+// Resolve the same classes/dependencies as runClient without launching Minecraft.
+allprojects {
+    afterEvaluate {
+        if (plugins.hasPlugin('java')) {
+            tasks.register('writeRendererCheckClasspath') {
+                doLast {
+                    project.file('.local').mkdirs()
+                    project.file('.local/check-classpath.txt').text = sourceSets.main.runtimeClasspath.asPath
+                }
+            }
+        }
+    }
+}

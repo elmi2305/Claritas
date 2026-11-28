@@ -10,24 +10,24 @@ public final class BiomeScratch {
         /**
          * A list of pre-allocated int[256] arrays that are currently unused and can be returned by getIntCache()
          */
-        private List freeSmallArrays = new ArrayList();
+        private final List<int[]> freeSmallArrays = new ArrayList<>();
 
         /**
          * A list of pre-allocated int[256] arrays that were previously returned by getIntCache() and which will not be re-
          * used again until resetIntCache() is called.
          */
-        private List inUseSmallArrays = new ArrayList();
+        private final List<int[]> inUseSmallArrays = new ArrayList<>();
 
         /**
          * A list of pre-allocated int[cacheSize] arrays that are currently unused and can be returned by getIntCache()
          */
-        private List freeLargeArrays = new ArrayList();
+        private final List<int[]> freeLargeArrays = new ArrayList<>();
 
         /**
          * A list of pre-allocated int[cacheSize] arrays that were previously returned by getIntCache() and which will not
          * be re-used again until resetIntCache() is called.
          */
-        private List inUseLargeArrays = new ArrayList();
+        private final List<int[]> inUseLargeArrays = new ArrayList<>();
 
         public int[] getIntCache(int par0)
         {
@@ -76,18 +76,14 @@ public final class BiomeScratch {
          */
         public void resetIntCache()
         {
-            if (!freeLargeArrays.isEmpty())
-            {
-                freeLargeArrays.remove(freeLargeArrays.size() - 1);
-            }
-
-            if (!freeSmallArrays.isEmpty())
-            {
-                freeSmallArrays.remove(freeSmallArrays.size() - 1);
-            }
-
-            freeLargeArrays.addAll(inUseLargeArrays);
-            freeSmallArrays.addAll(inUseSmallArrays);
+            // Point sampling resets this cache twice per query. Discarding one
+            // idle array each time forces it to be reallocated on the next query.
+            // Indexed transfer also avoids ArrayList.addAll's temporary array.
+            // Retention is bounded per thread, including ordinary world generation.
+            for(int i=0;i<inUseLargeArrays.size()&&freeLargeArrays.size()<128;++i)
+                freeLargeArrays.add(inUseLargeArrays.get(i));
+            for(int i=0;i<inUseSmallArrays.size()&&freeSmallArrays.size()<256;++i)
+                freeSmallArrays.add(inUseSmallArrays.get(i));
             inUseLargeArrays.clear();
             inUseSmallArrays.clear();
         }

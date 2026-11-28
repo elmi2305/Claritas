@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -16,7 +17,11 @@ import static makamys.neodymium.lod.LodMath.*;
 /** Reads and writes LOD regions (16x16 tiles of one level) as small gzip files. Thread-safe (no state). */
 public final class LodRegionIO {
     private static final int MAGIC = 0x4E444C44; // "NDLD"
-    private static final int VERSION = 15; // detached terrain and ground sampled separately
+    private static final int MIDPOINT_VERSION = 17;
+    private static final int VERSION = 18; // coarse representative chunks are shared between levels
+    private static final Object[] FILE_LOCKS=new Object[64];
+    static{for(int i=0;i<FILE_LOCKS.length;++i)FILE_LOCKS[i]=new Object();}
+    private static Object lock(File file){return FILE_LOCKS[file.getAbsolutePath().toLowerCase(Locale.ROOT).hashCode()&(FILE_LOCKS.length-1)];}
 
     /** An immutable copy of a tile's cells, safe to hand to another thread. */
     public static final class TileData {
@@ -61,12 +66,16 @@ public final class LodRegionIO {
 
     public static List<TileData> read(File dir, int level, int rx, int rz) throws IOException {
         File f = fileFor(dir, level, rx, rz);
+        synchronized(lock(f)){return readLocked(f,level,rx,rz);}
+    }
+    private static List<TileData> readLocked(File f,int level,int rx,int rz)throws IOException{
         List<TileData> out = new ArrayList<>();
         if (!f.isFile())
             return out;
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(new FileInputStream(f))))) {
-            if (in.readInt() != MAGIC || in.readInt() != VERSION)
-                return out;
+            if (in.readInt() != MAGIC) return out;
+            int version = in.readInt();
+            if (version != VERSION && version != MIDPOINT_VERSION) return out;
             if (in.readInt() != level || in.readInt() != rx || in.readInt() != rz)
                 return out;
             int count = in.readInt();
@@ -76,6 +85,10 @@ public final class LodRegionIO {
                 int[] c = new int[CELL_COUNT], a = new int[CELL_COUNT];
                 byte[] fl = new byte[CELL_COUNT];
                 in.readFully(fl);
+                if (version == MIDPOINT_VERSION && level >= 6) {
+                    for (int i = 0; i < CELL_COUNT; ++i)
+                        if ((fl[i] & LodTile.CENTER) != 0) fl[i] |= LodTile.LEGACY_CENTER;
+                }
                 for (int i = 0; i < CELL_COUNT; i++)
                     h[i] = in.readShort();
                 for (int i = 0; i < CELL_COUNT; i++)
@@ -108,6 +121,9 @@ public final class LodRegionIO {
 
     public static void write(File dir, int level, int rx, int rz, List<TileData> tiles) throws IOException {
         File f = fileFor(dir, level, rx, rz);
+        synchronized(lock(f)){writeLocked(f,level,rx,rz,tiles);}
+    }
+    private static void writeLocked(File f,int level,int rx,int rz,List<TileData> tiles)throws IOException{
         f.getParentFile().mkdirs();
         File tmp = new File(f.getPath() + ".tmp");
         int count = 0;
