@@ -13,6 +13,7 @@ final class LodClientSampleCache {
         if(samples.size()>limit){var oldest=samples.entrySet().iterator();oldest.next();oldest.remove();}
     }
     LodSample get(long key){return samples.get(key);}
+    boolean contains(long key){return samples.containsKey(key);}
     void remove(long key){samples.remove(key);}
     void retainKeys(LodLongSet keys){samples.keySet().removeIf(key->!keys.contains(key));}
     int size(){return samples.size();}

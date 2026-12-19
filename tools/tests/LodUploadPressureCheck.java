@@ -25,22 +25,24 @@ public class LodUploadPressureCheck {
         int[] faces=tile.gpuFaceCounts;float[] bounds=tile.gpuBounds;
         LodMesher.Input input=blank(LodMesher.Input.class);
         LodMesher.Result tooLarge=new LodMesher.Result(input,new byte[0],Integer.MAX_VALUE,3,4);
-        if(gpu.upload(tile,tooLarge))throw new AssertionError("Impossible allocation accepted");
+        boolean rejectedTooLarge=false;
+        try{gpu.upload(tile,tooLarge);}catch(LodGpu.UploadFault expected){rejectedTooLarge=true;}
+        if(!rejectedTooLarge)throw new AssertionError("Impossible allocation accepted");
         if(tile.gpuPage!=0||tile.gpuFirstVertex!=0||tile.gpuVertexCount!=oldCount||tile.gpuAnchorX!=123||tile.gpuAnchorZ!=-456
                 ||tile.meshMinY!=12||tile.meshMaxY!=98||tile.gpuFaceCounts!=faces||tile.gpuBounds!=bounds||tile.gpuLayoutRevision!=9)
             throw new AssertionError("Rejected replacement damaged published geometry");
-        if(gpu.usedBytes()!=oldCount*(long)LodMesher.VERTEX_BYTES||page.ranges.used()!=oldCount||page.ranges.largestFree()!=capacity-oldCount||gpu.deferredUploads!=1)
+        if(gpu.usedBytes()!=oldCount*(long)LodMesher.VERTEX_BYTES||page.ranges.used()!=oldCount||page.ranges.largestFree()!=capacity-oldCount||gpu.deferredUploads!=0)
             throw new AssertionError("Rejected replacement changed allocation bookkeeping");
         long budget=((Number)GpuMemoryLedger.snapshot().get("budgetBytes")).longValue();
         if(!GpuMemoryLedger.reserve(GpuMemoryLedger.Kind.NATIVE_VERTEX,budget))throw new AssertionError("Could not occupy shared budget");
-        if(gpu.upload(tile,new LodMesher.Result(input,new byte[0],260,3,4))||tile.gpuFirstVertex!=0||tile.gpuVertexCount!=oldCount
-                ||tile.gpuLayoutRevision!=9||tile.gpuBounds!=bounds||gpu.deferredUploads!=2||gpu.usedBytes()!=oldCount*(long)LodMesher.VERTEX_BYTES)
+        if(gpu.upload(tile,new LodMesher.Result(input,new byte[260*LodMesher.VERTEX_BYTES],260,3,4))||tile.gpuFirstVertex!=0||tile.gpuVertexCount!=oldCount
+                ||tile.gpuLayoutRevision!=9||tile.gpuBounds!=bounds||gpu.deferredUploads!=1||gpu.usedBytes()!=oldCount*(long)LodMesher.VERTEX_BYTES)
             throw new AssertionError("Budget-rejected growth damaged the old mesh");
         page.ranges.allocate(64);page.ranges.allocate(64);page.ranges.release(64,64);set(gpu,"used",128);set(gpu,"optimize",true);
         LodTile second=new LodTile(0,1,0);second.gpuPage=0;second.gpuFirstVertex=128;second.gpuVertexCount=64;
         second.gpuResidentIndex=1;set(gpu,"resident",new ArrayList<>(List.of(tile,second)));
-        if(gpu.upload(tile,new LodMesher.Result(input,new byte[0],96,3,4))||tile.gpuFirstVertex!=0||second.gpuFirstVertex!=128
-                ||page.ranges.used()!=128||page.ranges.largestFree()!=64||tile.gpuLayoutRevision!=9||gpu.compactions!=0||gpu.deferredUploads!=3)
+        if(gpu.upload(tile,new LodMesher.Result(input,new byte[96*LodMesher.VERTEX_BYTES],96,3,4))||tile.gpuFirstVertex!=0||second.gpuFirstVertex!=128
+                ||page.ranges.used()!=128||page.ranges.largestFree()!=64||tile.gpuLayoutRevision!=9||gpu.compactions!=0||gpu.deferredUploads!=2)
             throw new AssertionError("Denied page compaction mutated either live range");
         second.height[0]=123;second.known=second.exact=256;second.meshInputVersion=second.meshedVersion=7;
         second.meshGood=second.meshComplete=true;

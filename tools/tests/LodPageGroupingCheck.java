@@ -30,6 +30,25 @@ public class LodPageGroupingCheck {
             if((int)get(gpu,"groupedTileCount")!=at)throw new AssertionError("Incorrect grouped tile count");
             checked+=at;
         }
-        System.out.println("PASS: "+checked+" tiles retain page/origin identity, local offsets and stable grouping order over 1000 independent layouts");
+        clear.invoke(gpu);
+        List<LodTile> interleaved=new ArrayList<>();
+        for(int i=0;i<128;i++){
+            LodTile tile=new LodTile(0,i,0);
+            tile.gpuPage=i%4;
+            tile.gpuVertexCount=4;
+            tile.gpuAnchorX=8192;
+            interleaved.add(tile);
+        }
+        long lookups=gpu.originMapLookups;
+        group.invoke(gpu,interleaved);
+        if(gpu.originMapLookups-lookups!=4)throw new AssertionError("Interleaved tiles repeated page-origin lookups");
+        if((int)get(gpu,"originCount")!=4||(int)get(gpu,"groupedTileCount")!=128)throw new AssertionError("Interleaved grouping lost tiles");
+        group.invoke(gpu,interleaved);
+        if(gpu.originMapLookups-lookups!=4)throw new AssertionError("Repeated grouping lost its recent origins");
+        group.invoke(gpu,List.of());
+        group.invoke(gpu,interleaved);
+        if(gpu.originMapLookups-lookups!=8)throw new AssertionError("Retired origins remained cached");
+        if((int)get(gpu,"originCount")!=4||(int)get(gpu,"groupedTileCount")!=128)throw new AssertionError("Recreated groups lost tiles");
+        System.out.println("PASS: "+checked+" tiles retain page/origin identity and order; interleaved pages reuse only active origins");
     }
 }

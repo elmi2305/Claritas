@@ -21,8 +21,8 @@ public class LodLoadingPriorityCheck {
     }
     public static void main(String[] args)throws Exception{
         Class<?> u=Class.forName("sun.misc.Unsafe");Field f=u.getDeclaredField("theUnsafe");f.setAccessible(true);unsafe=f.get(null);allocate=u.getMethod("allocateInstance",Class.class);
-        require(LodLoadingPriority.nearFirst(0,1)&&LodLoadingPriority.nearFirst(2000,1),"Low flight lost nearby priority");
-        require(!LodLoadingPriority.nearFirst(65000,1)&&!LodLoadingPriority.nearFirst(0,16),"Satellite/zoom focus changed");
+        require(LodLoadingPriority.nearFirst(0,1)&&LodLoadingPriority.nearFirst(2000,1)&&LodLoadingPriority.nearFirst(65000,1),"Unzoomed play lost outward-from-player priority");
+        require(!LodLoadingPriority.nearFirst(0,16)&&!LodLoadingPriority.nearFirst(65000,16),"Zoom focus priority changed");
         require(LodLoadingPriority.priority(700,.8,true)<LodLoadingPriority.priority(100000,0,true),"Far screen centre outranked nearby side");
         require(LodLoadingPriority.priority(700,.8,false)>LodLoadingPriority.priority(100000,0,false),"Satellite focus order changed");
         LodManager manager=blank(LodManager.class);WorldClient world=blank(WorldClient.class);
@@ -38,7 +38,7 @@ public class LodLoadingPriorityCheck {
         far.known=far.exact=64;
         set(manager,LodManager.class,"store",store);set(manager,LodManager.class,"leaves",List.of(nearest,next,far));
         set(manager,LodManager.class,"workLeaves",List.of(nearest,next,far));set(manager,LodManager.class,"focusLeaves",List.of());
-        set(manager,LodManager.class,"mainQueue",new ConcurrentLinkedQueue<Runnable>());set(manager,LodManager.class,"ioOutstanding",new AtomicInteger());
+        set(manager,LodManager.class,"mainQueue",new LodFirstArrivals());set(manager,LodManager.class,"ioOutstanding",new AtomicInteger());
         LodLongMap<Long> requests=new LodLongMap<>();set(manager,LodManager.class,"requested",requests);
         set(manager,LodManager.class,"clientSampleCache",new LodClientSampleCache(4096));
         makamys.neodymium.config.Config.lodDistance=16384;

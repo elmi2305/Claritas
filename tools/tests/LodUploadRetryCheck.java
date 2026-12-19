@@ -24,9 +24,15 @@ public class LodUploadRetryCheck {
         AtomicInteger inFlight=new AtomicInteger(1);set(manager,"meshInFlight",inFlight);
         LodMesher.Input input=blank(LodMesher.Input.class);set(input,"key",tile.key);set(input,"version",1);
         LodMesher.PayloadPool pool = new LodMesher.PayloadPool();
-        byte[] payload = pool.borrow(511);
-        LodMesher.Result result=new LodMesher.Result(input,payload,Integer.MAX_VALUE,0,10);
+        int vertices = 260;
+        byte[] payload = pool.borrow(vertices * LodMesher.VERTEX_BYTES);
+        LodMesher.Result result=new LodMesher.Result(input,payload,vertices,0,10);
+        set(result,"dataLength",vertices * LodMesher.VERTEX_BYTES);
         set(result,"payloadOwner",pool);
+        long budget=((Number)makamys.neodymium.renderer.GpuMemoryLedger.snapshot().get("budgetBytes")).longValue();
+        if(!makamys.neodymium.renderer.GpuMemoryLedger.reserve(makamys.neodymium.renderer.GpuMemoryLedger.Kind.NATIVE_VERTEX,budget))
+            throw new AssertionError("Could not occupy shared budget");
+        try{
         Method drain=LodManager.class.getDeclaredMethod("processMeshResults");drain.setAccessible(true);
         drain.invoke(manager); // Initialize the work-budget classes before timing a real drain.
         queue.add(result);
@@ -34,7 +40,7 @@ public class LodUploadRetryCheck {
         if(queue.size()!=1||queue.peek()!=result||!tile.meshPending||gpu.deferredUploads!=1||tile.gpuFirstVertex!=0||tile.gpuVertexCount!=64)
             throw new AssertionError("Rejected upload state: queued="+queue.size()+", pending="+tile.meshPending
                     +", deferrals="+gpu.deferredUploads+", first="+tile.gpuFirstVertex+", vertices="+tile.gpuVertexCount);
-        if(pool.borrow(511)==payload)throw new AssertionError("Awaiting upload released its bytes to another worker");
+        if(pool.borrow(vertices * LodMesher.VERTEX_BYTES)==payload)throw new AssertionError("Awaiting upload released its bytes to another worker");
         drain.invoke(manager);if(gpu.deferredUploads!=1)throw new AssertionError("Upload retry ignored its cooldown");
         set(manager,"workLeaves",Collections.singletonList(tile));set(manager,"meshInputsNeedWork",true);
         Method request=LodManager.class.getDeclaredMethod("requestMeshes",long.class);request.setAccessible(true);request.invoke(manager,50_000L);
@@ -42,10 +48,13 @@ public class LodUploadRetryCheck {
             throw new AssertionError("Finished pending upload was rebuilt");
         set(manager,"nextGpuUploadRetryNanos",0L);set(manager,"anchorX",16);drain.invoke(manager);
         if(!queue.isEmpty()||tile.meshPending||inFlight.get()!=0)throw new AssertionError("Stale origin did not release retained result and slot");
-        if(pool.borrow(511)!=payload)throw new AssertionError("Stale origin did not release its payload");
+        if(pool.borrow(vertices * LodMesher.VERTEX_BYTES)!=payload)throw new AssertionError("Stale origin did not release its payload");
         for(int i=0;i<48;++i)queue.add(result);
         inFlight.set(48);set(manager,"meshInputsNeedWork",true);request.invoke(manager,50_000L);
         if(tile.meshPending||queue.size()!=48)throw new AssertionError("Completed-result backlog did not stop new meshing");
+        } finally {
+            makamys.neodymium.renderer.GpuMemoryLedger.change(makamys.neodymium.renderer.GpuMemoryLedger.Kind.NATIVE_VERTEX,-budget);
+        }
         LodLongSet splits=new LodLongSet();set(manager,"splitTiles",splits);set(manager,"generationLeaves",new LodLongSet());
         makamys.neodymium.config.Config.lodDistance=16384;LodTile parent=new LodTile(2,-1,0);
         for(int level=2;level<=14;++level)splits.add(LodMath.tileKey(level,-1,0));

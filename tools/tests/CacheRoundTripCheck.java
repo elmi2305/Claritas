@@ -26,9 +26,32 @@ public class CacheRoundTripCheck {
     }
     public static void main(String[] args)throws Exception{
         File directory=Files.createTempDirectory("claritas-cache-check-").toFile();
-        LodTile tile=new LodTile(5,-33,49);tile.height[0]=123;tile.color[0]=456;tile.flags[0]=3;tile.detached[0]=789;
+        LodTile tile=new LodTile(5,-33,49);tile.height[0]=123;tile.color[0]=456;tile.flags[0]=3;
+        for(int i=0;i<LodMath.CELL_COUNT;i++)tile.setDetached(i,0);
+        if(tile.copyDetached()!=null||tile.detachedAt(255)!=0)throw new AssertionError("Zero write allocated or changed data");
+        LodRegionIO.TileData empty=LodRegionIO.TileData.copyOf(tile);
+        LodRegionIO.write(directory,5,-3,3,Collections.singletonList(empty));
+        if(LodRegionIO.read(directory,5,-3,3).get(0).detached!=null)throw new AssertionError("Empty cache layer materialized");
+        File file=LodRegionIO.fileFor(directory,5,-3,3);
+        byte[] sparseBytes;
+        try (var input=new java.util.zip.GZIPInputStream(Files.newInputStream(file.toPath()))) { sparseBytes=input.readAllBytes(); }
+        // A dense all-zero legacy snapshot must serialize to the same V18 bytes,
+        // and a preexisting non-authoritative surface must be cleared during merge.
+        var denseEmpty=new LodRegionIO.TileData(empty.level,empty.tx,empty.tz,empty.height,empty.color,empty.aux,
+                empty.topState,empty.sideState,empty.ground,empty.groundColor,empty.flags,new long[LodMath.CELL_COUNT]);
+        LodRegionIO.write(directory,5,-3,3,Collections.singletonList(denseEmpty));
+        try (var input=new java.util.zip.GZIPInputStream(Files.newInputStream(file.toPath()))) {
+            if(!Arrays.equals(sparseBytes,input.readAllBytes()))throw new AssertionError("Empty cache format changed");
+        }
+        LodStore store=new LodStore(r->r.state=LodStore.REGION_LOADED,false);
+        LodTile stale=store.getOrCreate(5,-33,49,0);
+        stale.flags[0]=LodTile.KNOWN;stale.setDetached(0,987);
+        store.mergeLoaded(store.regionFor(5,-33,49),LodRegionIO.read(directory,5,-3,3),1);
+        if(stale.detachedAt(0)!=0||stale.height[0]!=123)throw new AssertionError("Authoritative zero did not replace old surface");
+        tile.setDetached(0,789);
         LodRegionIO.TileData copy=LodRegionIO.TileData.copyOf(tile);
-        tile.height[0]=0;tile.color[0]=0;tile.flags[0]=0;tile.detached[0]=0;
+        tile.height[0]=0;tile.color[0]=0;tile.flags[0]=0;tile.setDetached(0,0);
+        if(tile.detachedAt(0)!=0||empty.detached!=null)throw new AssertionError("Zero clear or empty snapshot alias");
         if(copy.height[0]!=123||copy.color[0]!=456||copy.flags[0]!=3||copy.detached[0]!=789)throw new AssertionError("Snapshot aliases live arrays");
         LodRegionIO.write(directory,5,-3,3,Collections.singletonList(frame(0)));
         ExecutorService threads=Executors.newFixedThreadPool(5);List<Future<?>> jobs=new ArrayList<>();

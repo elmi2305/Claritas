@@ -31,7 +31,12 @@ public final class LodHooks {
         default void claritas$clip(net.minecraft.src.ICamera camera,long viewStamp){((net.minecraft.src.WorldRenderer)this).updateInFrustum(camera);}
     }
     public interface Lightmap { int claritas$lightmapTexture(); }
-    public interface Frustum { boolean claritas$snapshot(double[] previous); }
+    public interface Frustum {
+        boolean claritas$snapshot(double[] previous);
+        default boolean claritas$curvedSectionVisible(net.minecraft.src.AxisAlignedBB box, double eyeHeight) {
+            return ((net.minecraft.src.ICamera)this).isBoundingBoxInFrustum(box);
+        }
+    }
     public interface LightCache { void claritas$cacheLight(int x, int y, int z); }
     public interface RenderView {
         default void claritas$queueClip(net.minecraft.src.WorldRenderer section){}
@@ -52,6 +57,8 @@ public final class LodHooks {
         void setLodSeed(long seed);
         LodSample sampleLodSparseSurface(int x, int z, int level);
         LodSparseTerrain prepareLodSparseTerrain(int x,int z,int level,long seed);
+        LodNoiseModel lodNoiseModel(long seed);
+        net.minecraft.src.NoiseGeneratorOctaves lodStoneNoise();
         boolean sampleLodTerrainTop(int x, int z, short[] heights, byte[] biomes, boolean[] thin);
     }
 }

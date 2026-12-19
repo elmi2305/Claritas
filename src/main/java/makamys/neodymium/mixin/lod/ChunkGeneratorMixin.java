@@ -55,9 +55,17 @@ public abstract class ChunkGeneratorMixin implements LodHooks.Generator {
         return lodBiomeManager != null ? lodBiomeManager : world.getWorldChunkManager();
     }
 
-    public makamys.neodymium.lod.LodSparseTerrain prepareLodSparseTerrain(int cx,int cz,int level,long seed){
+    public makamys.neodymium.lod.LodNoiseModel lodNoiseModel(long seed){
         if(lodGpuModel==null)lodGpuModel=new makamys.neodymium.lod.LodNoiseModel(noiseGen1,noiseGen2,noiseGen3,noiseGen6,seed);
-        return new makamys.neodymium.lod.LodSparseTerrain(lodBiomeManager!=null?lodBiomeManager:worldObj.getWorldChunkManager(),lodGpuModel,cx,cz,level);
+        return lodGpuModel;
+    }
+
+    public NoiseGeneratorOctaves lodStoneNoise(){
+        return noiseGen4;
+    }
+
+    public makamys.neodymium.lod.LodSparseTerrain prepareLodSparseTerrain(int cx,int cz,int level,long seed){
+        return new makamys.neodymium.lod.LodSparseTerrain(lodBiomeManager!=null?lodBiomeManager:worldObj.getWorldChunkManager(),lodNoiseModel(seed),cx,cz,level);
     }
 
     public makamys.neodymium.lod.LodSample sampleLodSparseSurface(int cx,int cz,int level) {

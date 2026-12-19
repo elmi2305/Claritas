@@ -11,9 +11,10 @@ import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.*;
 import org.spongepowered.asm.mixin.injection.callback.*;
 import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
+import makamys.neodymium.renderer.WorldCurvature;
 
 @Mixin(RenderGlobal.class)
-public abstract class MixinRenderGlobal implements LodHooks.RenderView {
+public abstract class MixinRenderGlobal implements LodHooks.RenderView, makamys.neodymium.benchmark.BenchmarkHooks.RenderView {
     @Shadow public WorldRenderer[] sortedWorldRenderers;
     @Shadow private WorldRenderer[] worldRenderers;
     @Shadow private WorldClient theWorld;
@@ -23,8 +24,14 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
     @Shadow private int renderChunksWide, renderChunksDeep, renderChunksTall;
     @Shadow private int minBlockX, minBlockZ, maxBlockX, maxBlockZ;
     @Shadow public int renderersLoaded, renderersBeingClipped, renderersBeingRendered, renderersBeingOccluded, renderersSkippingRenderPass;
+    @Shadow private int countEntitiesTotal, countEntitiesRendered;
+    @Shadow private int countLivingEntitiesTotal, countLivingEntitiesRendered;
+    @Shadow private int countItemEntitiesTotal, countItemEntitiesRendered;
+    @Shadow private int countOtherEntitiesTotal, countOtherEntitiesRendered;
     @Shadow private List<WorldRenderer> worldRenderersToUpdate;
+    @Unique private static final boolean CLARITAS$ZOOMED_ENTITIES = Boolean.parseBoolean(System.getProperty("neodymium.lod.zoomedEntities", "true"));
     @Unique private final double[] claritas$lastView = new double[27];
+    @Unique private final WorldCurvature.Position claritas$curvedEntityCenter=new WorldCurvature.Position();
     @Unique private final NativeClipQueue<WorldRenderer> claritas$dirtyClips=new NativeClipQueue<>();
     @Unique private final NativeClipVolume claritas$clipVolume = new NativeClipVolume();
     @Unique private boolean claritas$clipVolumeInitialized;
@@ -33,6 +40,8 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
     @Unique private boolean claritas$fullClip=true;
     @Unique private long claritas$clipFullPasses,claritas$clipDirtyVisits;
     @Unique private long claritas$clipViewStamp;
+    @Unique private float claritas$clipCurvature;
+    @Unique private double claritas$clipEyeHeight;
     @Unique private NativeSectionStats<WorldRenderer> claritas$sectionStats;
     @Unique private long claritas$viewRevision;
     @Unique private long claritas$submittedTerrain = -1, claritas$submittedView = -1;
@@ -67,6 +76,55 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
         --claritas$occlusionBatchDepth;
     }
 
+    @Override
+    public int claritas$pendingRebuilds() {
+        if(LodManager.nativeBeyondView() && LodManager.visualReady())return 0;
+        int pending = 0;
+        for (WorldRenderer renderer : worldRenderersToUpdate)
+            if (renderer != null && renderer.needsUpdate && renderer.isInFrustum) ++pending;
+        if(Neodymium.isActive())pending+=Neodymium.renderer.pendingGpuUploads();
+        return pending;
+    }
+    @Override
+    public java.util.Map<String, Object> claritas$entityRenderCounts() {
+        java.util.Map<String, Object> counts = new java.util.LinkedHashMap<>();
+        counts.put("total", countEntitiesTotal); counts.put("rendered", countEntitiesRendered);
+        counts.put("livingTotal", countLivingEntitiesTotal); counts.put("livingRendered", countLivingEntitiesRendered);
+        counts.put("itemsTotal", countItemEntitiesTotal); counts.put("itemsRendered", countItemEntitiesRendered);
+        counts.put("otherTotal", countOtherEntitiesTotal); counts.put("otherRendered", countOtherEntitiesRendered);
+        counts.put("savedProxySnapshot", SavedEntityProxies.snapshotSize());
+        counts.put("savedProxyVisitedSkipped", SavedEntityProxies.visitedSkipped());
+        counts.put("savedProxyRendered", SavedEntityProxies.lastDrawn());
+        counts.put("savedProxyScanPending", SavedEntityProxies.scanPending());
+        counts.put("savedProxyScannedRegions", SavedEntityProxies.scannedRegions());
+        counts.put("savedProxyScanMillis", SavedEntityProxies.scanMillis());
+        counts.put("savedProxyScanRadius", SavedEntityProxies.scanRadius());
+        return counts;
+    }
+
+    /** A zoom-qualified loaded entity can outlive the chunk containing its world position. */
+    @Redirect(method = "renderEntities", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/src/WorldClient;blockExists(III)Z"))
+    private boolean claritas$allowZoomedDistantEntity(net.minecraft.src.WorldClient world, int x, int y, int z) {
+        if (world.blockExists(x, y, z)) return true;
+        if (!CLARITAS$ZOOMED_ENTITIES || !LodManager.isActive() || LodZoom.magnification() <= 1.05) return false;
+        return x >= -30_000_000 && x < 30_000_000 && z >= -30_000_000 && z < 30_000_000;
+    }
+
+    @ModifyArg(method = "renderEntities", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/src/ICamera;isBoundingBoxInFrustum(Lnet/minecraft/src/AxisAlignedBB;)Z"), index = 0)
+    private AxisAlignedBB claritas$curveEntityFrustumBox(AxisAlignedBB box) {
+        if (!LodManager.isActive()) return box;
+        return WorldCurvature.curveBounds(box, RenderManager.renderPosX, RenderManager.renderPosY, RenderManager.renderPosZ,
+                claritas$curvedEntityCenter);
+    }
+    @Inject(method = "renderEntities", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/src/RenderHelper;enableStandardItemLighting()V"))
+    private void claritas$renderSavedEntities(Vec3 view, ICamera camera, float partial, CallbackInfo ci) {
+        int drawn = SavedEntityProxies.render(mc, camera, partial);
+        countEntitiesTotal += drawn; countEntitiesRendered += drawn;
+        countOtherEntitiesTotal += drawn; countOtherEntitiesRendered += drawn;
+    }
     @Override
     public boolean claritas$occlusionReady(){
         if(Neodymium.isActive()&&Neodymium.renderer.pendingGpuUploads()!=0)return false;
@@ -105,6 +163,31 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
                     &&(renderer.posX>>4)>=minCx&&(renderer.posX>>4)<=maxCx
                     &&(renderer.posZ>>4)>=minCz&&(renderer.posZ>>4)<=maxCz)return false;
         return true;
+    }
+
+    @Override
+    public java.util.Map<String, Object> claritas$rendererStatistics() {
+        java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("backend", makamys.neodymium.benchmark.BenchmarkHooks.backend());
+        result.put("terrainRevision", LodHooks.terrainRevision);
+        result.put("viewRevision", claritas$viewRevision);
+        result.put("nativeStatsPolicy","direct-opaque-clip-updates-v3");
+        if(claritas$sectionStats!=null){result.put("nativeStatsFullPasses",claritas$sectionStats.fullPasses);result.put("nativeStatsSectionVisits",claritas$sectionStats.sectionVisits);result.put("nativeStatsIndexed",claritas$sectionStats.indexed());}
+        result.put("nativeClipPolicy","changed-sections-and-volume-v2");
+        result.put("nativeClipViewChanges",claritas$clipViewStamp);
+        result.put("nativeClipFullPasses",claritas$clipFullPasses);
+        result.put("nativeClipDirtyVisits",claritas$clipDirtyVisits);
+        result.put("nativeClipVolumeReuses",claritas$clipVolumeReuses);
+        result.put("nativeOcclusionQueryVersion","batched-sections-v1");
+        result.put("nativeOcclusionBatches",claritas$occlusionBatches);
+        result.put("nativeOcclusionQueueVisits",claritas$occlusionQueueVisits);
+        result.put("nativeOcclusionIndexedQueries",claritas$indexedOcclusionQueries);
+        result.put("nativeRebuildCalls",claritas$nativeRebuildCalls);
+        result.put("nativeRebuiltSections",claritas$nativeRebuiltSections);
+        result.put("nativeRebuildBudgetYields",claritas$nativeBudgetYields);
+        result.put("nativeRebuildMaxMicros",claritas$nativeRebuildMaxMicros);
+        if(makamys.neodymium.renderer.NativeWorkTrace.ENABLED)result.put("nativeWorkDiagnostics",makamys.neodymium.renderer.NativeWorkTrace.snapshot());
+        return result;
     }
 
     @Inject(method = "renderSortedRenderers", at = @At("HEAD"), cancellable = true)
@@ -212,8 +295,13 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
             claritas$dirtyClips.clear();claritas$fullClip=true;return;
         }
         boolean changed = !(camera instanceof LodHooks.Frustum frustum) || frustum.claritas$snapshot(claritas$lastView);
+        double eyeHeight = mc.renderViewEntity != null ? mc.renderViewEntity.getEyeHeight() : 0.0;
+        float curvature=WorldCurvature.radiusAtEye(claritas$lastView[1]+eyeHeight);
+        changed |= curvature != claritas$clipCurvature || (curvature > 0 && eyeHeight != claritas$clipEyeHeight);
+        claritas$clipCurvature=curvature;
+        claritas$clipEyeHeight=eyeHeight;
         if(changed)++claritas$clipViewStamp;
-        boolean trackVolume = camera instanceof LodHooks.Frustum && Neodymium.isActive() && LodManager.nativeBeyondView();
+        boolean trackVolume = curvature==0 && camera instanceof LodHooks.Frustum && Neodymium.isActive() && LodManager.nativeBeyondView();
         if (!trackVolume) claritas$clipVolumeInitialized = false;
         boolean reuseVolume = changed && claritas$clipVolumeInitialized && claritas$clipVolumeClass != 0
                 && claritas$clipVolume.classify(claritas$lastView) == claritas$clipVolumeClass;
@@ -310,11 +398,11 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
         int rebuilt = 0;
         for (int i = near.size() - 1; i >= 0; --i) {
             if((rebuilt>0||frameAlreadyWorked)&&System.nanoTime()>=deadline)break;
-            near.get(i).updateRenderer();++rebuilt;
+            claritas$rebuildSection(near.get(i));++rebuilt;
         }
         for (int i = 0; i < candidateCount; ++i) {
             if ((rebuilt>0||frameAlreadyWorked)&&System.nanoTime()>=deadline) break;
-            candidates[i].updateRenderer();
+            claritas$rebuildSection(candidates[i]);
             ++rebuilt;
         }
         near.clear();
@@ -325,6 +413,12 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
         LodManager.chargeNativeRebuild(rebuildEnd-rebuildStart);
         if(!worldRenderersToUpdate.isEmpty()&&rebuildEnd>=deadline)++claritas$nativeBudgetYields;
         cir.setReturnValue(worldRenderersToUpdate.isEmpty()||LodManager.nativeRebuildAllowance()==0);
+    }
+
+    @Unique private void claritas$rebuildSection(WorldRenderer section){
+        makamys.neodymium.renderer.NativeWorkTrace.Sample trace=makamys.neodymium.renderer.NativeWorkTrace.begin();
+        try{section.updateRenderer();}
+        finally{makamys.neodymium.renderer.NativeWorkTrace.end(makamys.neodymium.renderer.NativeWorkTrace.Stage.SECTION,trace,section.posX,section.posY,section.posZ);}
     }
 
     // Extend the native sky geometry. Other mods can still replace the draw calls with their own sky.
@@ -360,7 +454,7 @@ public abstract class MixinRenderGlobal implements LodHooks.RenderView {
     }
 
     public void claritas$updateStats() {
-        if(claritas$sectionStats==null)claritas$sectionStats=new NativeSectionStats<>();
+        if(claritas$sectionStats==null)claritas$sectionStats=new NativeSectionStats<>(section -> section.chunkIndex);
         claritas$sectionStats.refresh(sortedWorldRenderers,section->section.skipRenderPass[0]?0:!section.isInFrustum?1:2);
         renderersLoaded=claritas$sectionStats.loaded();renderersBeingOccluded=0;
         renderersSkippingRenderPass=claritas$sectionStats.count(0);

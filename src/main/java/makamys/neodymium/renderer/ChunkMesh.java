@@ -78,6 +78,12 @@ public class ChunkMesh extends Mesh {
     }
 
     public void addTessellatorData(Tessellator t) {
+        NativeWorkTrace.Sample trace=NativeWorkTrace.begin();
+        try{addTessellatorDataImpl(t);}
+        finally{NativeWorkTrace.end(NativeWorkTrace.Stage.CAPTURE,trace,x*16,y*16,z*16);}
+    }
+
+    private void addTessellatorDataImpl(Tessellator t) {
         tesselatorDataCount++;
         
         if(t.vertexCount == 0) {
@@ -174,12 +180,15 @@ public class ChunkMesh extends Mesh {
     }
 
     public void finishConstruction() {
-        var buf = polygonBuf.get();
-        polygonCount = buf.size / Neodymium.util.polygonSize(verticesPerPolygon);
-        buffer = createBuffer(buf.data);
-        bufferSize = buffer.limit();
-        usedRAM.getAndAdd(bufferSize);
-        buf.reset();
+        NativeWorkTrace.Sample trace=NativeWorkTrace.begin();
+        try{
+            var buf = polygonBuf.get();
+            polygonCount = buf.size / Neodymium.util.polygonSize(verticesPerPolygon);
+            buffer = createBuffer(buf.data);
+            bufferSize = buffer.limit();
+            usedRAM.getAndAdd(bufferSize);
+            buf.reset();
+        }finally{NativeWorkTrace.end(NativeWorkTrace.Stage.PACK,trace,x*16,y*16,z*16);}
     }
 
     //Used by FalseTweaks when cancelling a threaded render job

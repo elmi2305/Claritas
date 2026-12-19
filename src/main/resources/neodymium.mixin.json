@@ -6,6 +6,7 @@
   "mixins": [
     "EntityRendererMixin",
     "lod.EntityRendererLodMixin",
+    "lod.EntityZoomRangeMixin",
     "MinecraftMixin",
     "MixinRenderGlobal",
     "MixinTessellator",
@@ -21,9 +22,12 @@
     "lod.TranslucentEdgeLodMixin",
     "lod.ChunkGeneratorMixin",
     "lod.ServerChunkResidencyMixin",
+    "lod.TeleportChunkTrackerMixin",
     "lod.ChunkSendMixin",
     "lod.IntCacheMixin",
-    "lod.NoiseArrayMixin"
+    "lod.NoiseArrayMixin",
+    "benchmark.WorldBenchmarkMixin",
+    "benchmark.WorldServerBenchmarkMixin"
   ],
   "injectors": {
     "defaultRequire": 1,
@@ -33,7 +37,13 @@
     "sound.SoundSystemCommandMixin",
     "sound.SoundManagerCommandAccessMixin",
     "MixinGuiMainMenu",
+    "benchmark.MinecraftBenchmarkMixin",
+    "benchmark.SoundBenchmarkMixin",
+    "benchmark.GuiScreenBenchmarkAccess",
     "lod.ChunkUnloadMixin",
+    "lod.EntityCurvatureMixin",
+    "lod.TeleportPositionMixin",
+    "lod.SavedWindmillRendererMixin",
     "lod.FluidHeightMixin",
     "lod.FluidEdgeLodMixin",
     "lod.RenderListMixin",

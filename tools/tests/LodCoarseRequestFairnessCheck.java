@@ -27,14 +27,38 @@ public class LodCoarseRequestFairnessCheck {
         coarse.known=coarse.exact=64;
         set(manager,LodManager.class,"store",store);set(manager,LodManager.class,"leaves",List.of(fine,coarse));
         set(manager,LodManager.class,"workLeaves",List.of(fine,coarse));set(manager,LodManager.class,"focusLeaves",List.of());
-        set(manager,LodManager.class,"mainQueue",new ConcurrentLinkedQueue<Runnable>());set(manager,LodManager.class,"ioOutstanding",new AtomicInteger());
+        set(manager,LodManager.class,"mainQueue",new LodFirstArrivals());set(manager,LodManager.class,"ioOutstanding",new AtomicInteger());
         LodLongMap<Long> requests=new LodLongMap<>();set(manager,LodManager.class,"requested",requests);
         set(manager,LodManager.class,"clientSampleCache",new LodClientSampleCache(4096));
         Method refill=LodManager.class.getDeclaredMethod("requestData",long.class);refill.setAccessible(true);refill.invoke(manager,100_000L);
+        int far=countRequests(requests,coarse);
+        if(far!=16||requests.size()!=256)throw new AssertionError("Near work starved coarse reserve or exceeded budget: far="+far+" total="+requests.size());
+
+        // New work at the same level must not keep a nearly prepared visible
+        // replacement stuck behind the grid's earlier passes.
+        LodTile newTile=store.getOrCreate(13,1,1,1);
+        newTile.workPriority=2;coarse.workPriority=1;
+        LodTile offscreen=store.getOrCreate(14,-1,1,1);
+        offscreen.workPriority=Double.POSITIVE_INFINITY;
+        set(manager,LodManager.class,"workLeaves",List.of(fine,coarse,newTile,offscreen));
+        requests.clear();
+        refill.invoke(manager,100_016L);
+        boolean finish=Boolean.getBoolean("neodymium.lod.finishCoarseRefinement");
+        int first=countRequests(requests,coarse), second=countRequests(requests,newTile);
+        if(first!=(finish?16:0)||second!=(finish?0:16)||countRequests(requests,offscreen)!=0||requests.size()!=256)
+            throw new AssertionError("Coarse ordering or reservation invalid: first="+first+" second="+second+" total="+requests.size());
+        requests.clear();
+        set(manager,LodManager.class,"initialCoverageSeconds",-1d);
+        refill.invoke(manager,100_032L);
+        if(countRequests(requests,coarse)!=0||countRequests(requests,newTile)!=16||requests.size()!=256)
+            throw new AssertionError("Finish-first ordering changed requests before initial coverage");
+        System.out.println("PASS: 16 reserved coarse requests, no offscreen admissions, and unchanged initial coverage; finish-first="+finish);
+    }
+
+    private static int countRequests(LodLongMap<Long> requests,LodTile coarse){
         int far=0;for(int z=0;z<16;++z)for(int x=0;x<16;++x)
             if(requests.containsKey(LodMath.chunkKey(LodMath.coarseSampleChunk(coarse.level,coarse.tx,x),
                     LodMath.coarseSampleChunk(coarse.level,coarse.tz,z))))++far;
-        if(far!=16||requests.size()!=256)throw new AssertionError("Near work starved coarse reserve or exceeded budget: far="+far+" total="+requests.size());
-        System.out.println("PASS: busy near tile receives 240 requests, far coarse tile 16, with total refill capped at 256");
+        return far;
     }
 }

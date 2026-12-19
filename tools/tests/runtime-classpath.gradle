@@ -2,11 +2,60 @@
 allprojects {
     afterEvaluate {
         if (plugins.hasPlugin('java')) {
+            def wandClasses = project.layout.buildDirectory.dir('renderer-checks/wand')
+            def compileWand = tasks.register('compileWandSurfaceCheck', JavaCompile) {
+                dependsOn tasks.named('classes')
+                source(project.file('tools/tests/WandSurfaceCheck.java'))
+                classpath = sourceSets.main.runtimeClasspath
+                destinationDirectory.set(wandClasses)
+                options.compilerArgs += ['-proc:none']
+            }
+            tasks.register('checkWandSurface', JavaExec) {
+                dependsOn compileWand
+                classpath = project.files(wandClasses) + sourceSets.main.runtimeClasspath
+                mainClass.set('makamys.neodymium.item.WandSurfaceCheck')
+            }
+            def regionClasses = project.layout.buildDirectory.dir('renderer-checks/saved-region')
+            def compileRegion = tasks.register('compileSavedEntityCheck', JavaCompile) {
+                dependsOn tasks.named('classes')
+                source(project.file('tools/tests/SavedEntityRegionReaderCheck.java'))
+                classpath = sourceSets.main.runtimeClasspath
+                destinationDirectory.set(regionClasses)
+                options.compilerArgs += ['-proc:none']
+            }
+            tasks.register('checkSavedEntities', JavaExec) {
+                dependsOn compileRegion
+                classpath = project.files(regionClasses) + sourceSets.main.runtimeClasspath
+                mainClass.set('makamys.neodymium.lod.SavedEntityRegionReaderCheck')
+                args project.file('run/benchmark-fixtures/FW-SAVED-ENTITY-FAR-FLAT/region/r.0.5.mca')
+            }
             tasks.register('writeRendererCheckClasspath') {
                 doLast {
                     project.file('.local').mkdirs()
                     project.file('.local/check-classpath.txt').text = sourceSets.main.runtimeClasspath.asPath
                 }
+            }
+            def sparseClasses = project.layout.buildDirectory.dir('renderer-checks/sparse')
+            def sparseChecks=['CacheRoundTripCheck','LodMeshHeightSnapshotCheck','LodOceanCapCheck']
+            def compileSparse = tasks.register('compileSparseTerrainChecks',JavaCompile) {
+                dependsOn tasks.named('classes')
+                source(sparseChecks.collect { project.file("tools/tests/${it}.java") })
+                classpath=sourceSets.main.runtimeClasspath
+                destinationDirectory.set(sparseClasses)
+                options.compilerArgs+=['-proc:none']
+            }
+            def checks = sparseChecks.collect { name ->
+                tasks.register("run${name}",JavaExec) {
+                    dependsOn compileSparse
+                    classpath=project.files(sparseClasses)+sourceSets.main.runtimeClasspath
+                    mainClass.set("makamys.neodymium.lod.${name}")
+                    def temp=project.layout.buildDirectory.dir('renderer-checks/tmp').get().asFile
+                    systemProperty 'java.io.tmpdir',temp.absolutePath
+                    doFirst {temp.mkdirs()}
+                }
+            }
+            tasks.register('checkSparseTerrain') {
+                dependsOn checks
             }
         }
     }

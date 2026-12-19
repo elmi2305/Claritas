@@ -23,11 +23,14 @@ final class LodDrawSelection<T> {
         default boolean cachedChildren(){return false;}
         default void requestFallback(T tile){}
         default boolean trackLoadingFog(){return false;}
+        default void replaced(T tile){}
+        default boolean clipWorld(){return false;}
         default boolean visibleHole(int level,int x,int z){return false;}
     }
     private final Access<T> access;
     private final boolean partialCoverage;
     private final boolean trackLoadingFog;
+    private final boolean clipWorld;
     private final double x,z,radius;
     private final int top,minX,maxX,minZ,maxZ;
     private int rootX,rootZ,depth;
@@ -52,6 +55,7 @@ final class LodDrawSelection<T> {
         rootX=minX;rootZ=minZ;this.access=access;coverage=visibleCoverage=radius;
         partialCoverage=access.partialCoverage();
         trackLoadingFog=access.trackLoadingFog();
+        clipWorld=access.clipWorld();
         frames=(Frame<T>[])new Frame<?>[top+1];for(int i=0;i<frames.length;++i)frames[i]=new Frame<>();
     }
     boolean step(long deadline){return step(deadline,Integer.MAX_VALUE);}
@@ -73,7 +77,8 @@ final class LodDrawSelection<T> {
             Frame<T> f=frames[depth-1];
             if(f.phase==VISIT){
                 int size=tileSizeBlocks(f.level);
-                double distance=distToSquare(x,z,f.x*(double)size,f.z*(double)size,size);
+                double distance=clipWorld?LodWorldBounds.distance(x,z,f.x*(double)size,f.z*(double)size,size)
+                        :distToSquare(x,z,f.x*(double)size,f.z*(double)size,size);
                 if(distance>radius){pop(ALL_QUADRANTS);continue;}
                 f.tile=access.get(f.level,f.x,f.z);f.selfReady=f.tile!=null&&access.ready(f.tile);
                 if(f.level==0||!access.split(f.level,f.x,f.z)){
@@ -109,6 +114,7 @@ final class LodDrawSelection<T> {
                     push(f.level-1,f.x*2+(child>>1),f.z*2+(child&1),
                             f.ancestorReady||f.selfReady,partialCoverage&&f.selfReady);
                 }else if(f.coveredQuadrants==ALL_QUADRANTS){
+                    if(f.selfReady)access.replaced(f.tile);
                     pop(ALL_QUADRANTS);
                 }else{
                     if(f.tile!=null)access.requestFallback(f.tile);

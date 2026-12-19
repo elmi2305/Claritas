@@ -13,6 +13,7 @@ public final class LodZoomTileRequestCheck {
         unsafeField.setAccessible(true);
         LodManager manager=(LodManager)unsafeType.getMethod("allocateInstance",Class.class)
                 .invoke(unsafeField.get(null),LodManager.class);
+        checkDispatch(manager);
         LodStore store=new LodStore(region->region.state=LodStore.REGION_LOADED,false);
         LodTile first=store.getOrCreate(2,-2,1,0), second=store.getOrCreate(2,3,-4,0);
         LodTile offscreen=store.getOrCreate(2,5,6,0);
@@ -22,6 +23,7 @@ public final class LodZoomTileRequestCheck {
         LodLongMap<Long> requests=new LodLongMap<>();
         set(manager,"store",store);
         set(manager,"workLeaves",List.of(first,second,offscreen));
+        set(manager,"zoomBranchWork",List.of());
         set(manager,"zoomPromotionWork",List.of());
         set(manager,"requested",requests);
         set(manager,"clientSampleCache",new LodClientSampleCache(16));
@@ -61,6 +63,21 @@ public final class LodZoomTileRequestCheck {
         }
         checkGroupPublication(unsafeType, unsafeField.get(null));
         System.out.println("PASS: ordered zoom requests, bounded child requests and whole-group publication");
+    }
+
+    private static void checkDispatch(LodManager manager){
+        manager.updateZoomDispatch(1,1,0,175,0,true);
+        manager.updateZoomDispatch(500_000_000L,1,0,175,0,true);
+        if(manager.directZoomSamples())throw new AssertionError("Early dispatch");
+        manager.updateZoomDispatch(500_000_001L,1,0,175,0,true);
+        if(!manager.directZoomSamples())throw new AssertionError("Stationary zoom did not engage");
+        manager.updateZoomDispatch(600_000_001L,1,1,175,0,true);
+        if(manager.directZoomSamples())throw new AssertionError("Movement kept dispatch enabled");
+        manager.updateZoomDispatch(1_200_000_001L,2,1,175,0,true);
+        if(manager.directZoomSamples())throw new AssertionError("Turn kept dispatch enabled");
+        manager.updateZoomDispatch(1_800_000_001L,2,1,175,0,true);
+        manager.updateZoomDispatch(1_800_000_002L,2,1,175,0,false);
+        if(manager.directZoomSamples())throw new AssertionError("Release kept dispatch enabled");
     }
 
     private static void checkGroupPublication(Class<?> unsafeType, Object unsafe) throws Exception {

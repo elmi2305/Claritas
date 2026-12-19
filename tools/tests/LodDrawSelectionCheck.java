@@ -80,13 +80,13 @@ public class LodDrawSelectionCheck {
 
         LodLoadingFog fog=new LodLoadingFog();
         long time=1;
-        fog.advance(time,4096,64,192);
+        fog.advance(time,4096,64,192,false);
         if(fog.start()!=192||fog.end()!=224)throw new AssertionError("Initial loading fog should preserve the ready native range");
-        fog.advance(time+=50_000_000,4096,1024,192);
+        fog.advance(time+=50_000_000,4096,1024,192,false);
         if(fog.end()<=224||fog.end()>=1024)throw new AssertionError("Fog should ease outward toward newly drawn terrain");
-        for(int i=0;i<160;++i)fog.advance(time+=50_000_000,4096,8192,192);
+        for(int i=0;i<160;++i)fog.advance(time+=50_000_000,4096,8192,192,false);
         if(fog.end()!=4096||fog.start()!=1024)throw new AssertionError("Full coverage should restore ordinary distance fog");
-        fog.advance(time+50_000_000,4096,64,192);
+        fog.advance(time+50_000_000,4096,64,192,false);
         if(fog.end()>=4096||fog.end()<=224)throw new AssertionError("Fog should close in smoothly when visible coverage is lost");
     }
 }

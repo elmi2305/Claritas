@@ -28,15 +28,24 @@ import static org.lwjgl.opengl.ARBBufferStorage.*;
 /** Bounded, nonblocking GL-thread noise batches. Workers submit immutable seed/biome inputs. */
 public final class LodGpuNoise {
     public static final boolean ENABLED=Boolean.parseBoolean(System.getProperty("neodymium.lod.gpuNoise","true"));
-    private static final int MAX_COLUMNS=512, INPUT_COLUMN_BYTES=4*Integer.BYTES, MODEL_BYTES=LodNoiseModel.OCTAVES*LodNoiseModel.OCTAVE_BYTES;
+    private static final boolean COALESCE_SMALL_BATCHES=Boolean.getBoolean("neodymium.lod.coalesceSeedBatches");
+    private static final int MAX_COLUMNS=1024, HIGH_WORK_COLUMNS=512, INPUT_COLUMN_BYTES=4*Integer.BYTES, MODEL_BYTES=LodNoiseModel.OCTAVES*LodNoiseModel.OCTAVE_BYTES;
+    private static final int COALESCE_COLUMNS=32;
+    private static final long COALESCE_NANOS=1_000_000L;
     private static final int INPUT_BYTES=MAX_COLUMNS*INPUT_COLUMN_BYTES, OUTPUT_VALUES=MAX_COLUMNS*52;
     private static final int OUTPUT_BYTES=OUTPUT_VALUES*Double.BYTES;
     private static final RuntimeException CANCELLED=new IllegalStateException("GPU noise epoch retired");
     private static final RuntimeException CPU_ONLY=new IllegalStateException("CPU terrain noise selected");
+    interface ColumnBatch {
+        LodNoiseModel model();
+        int columns();
+        void writeInputs(ByteBuffer upload);
+    }
     interface Completion {
         void accept(ReadbackBatch batch, int offset, Throwable error);
     }
-    private record Request(int epoch,LodSparseTerrain terrain,Completion completion){}
+    private record Request(int epoch,ColumnBatch terrain,Completion completion,long queuedNanos){}
+    private static final ConcurrentLinkedQueue<Request> pendingHigh=new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<Request> pending=new ConcurrentLinkedQueue<>();
     private static final Slot[] slots={new Slot(),new Slot(),new Slot()};
     private static final ReadbackPool readbacks=new ReadbackPool(slots.length*4, OUTPUT_VALUES);
@@ -46,6 +55,52 @@ public final class LodGpuNoise {
     private static boolean persistent;
     private static long submitted,completed,columns,maxPumpNanos,readbackNanos,dispatches,cancelled,compileNanos,maxReadbackNanos,maxDispatchNanos;
     private static long readbackCopies,readbackDeferrals;
+    private static long smallDispatches,coalescedPumps;
+    static long packingDispatches,packingColumns;
+    private static SpeedupProbe speedupProbe = Boolean.getBoolean("neodymium.lod.debugSeedPipeline") ? new SpeedupProbe() : null;
+
+    /** Samples GL-thread wakeups during the capped work loop without additional GL calls. */
+    private static final class SpeedupProbe {
+        long pumps, empty, emptyWithServerWork, emptyWithWorkers, occupiedSlots, pendingInput;
+        long lastPumpNanos, intervalNanos, intervals, intervalsAbove3ms, maxIntervalNanos;
+        long fenceChecks, readyFences;
+
+        void observe(boolean hasInput, int inFlight) {
+            long now = System.nanoTime();
+            if (lastPumpNanos != 0) {
+                long interval = now - lastPumpNanos;
+                intervalNanos += interval;
+                ++intervals;
+                if (interval > 3_000_000L) ++intervalsAbove3ms;
+                maxIntervalNanos = Math.max(maxIntervalNanos, interval);
+            }
+            lastPumpNanos = now;
+            ++pumps;
+            occupiedSlots += inFlight;
+            if (hasInput) ++pendingInput;
+            if (!hasInput && inFlight == 0) {
+                ++empty;
+                if (LodGenerator.queued.get() > 0) ++emptyWithServerWork;
+                if (LodGenerator.sparseOutstanding.get() > 0) ++emptyWithWorkers;
+            }
+        }
+
+        Map<String,Object> snapshot() {
+            Map<String,Object> out = new LinkedHashMap<>();
+            out.put("pumps", pumps);
+            out.put("noInputOrFence", empty);
+            out.put("emptyWithQueuedGeneration", emptyWithServerWork);
+            out.put("emptyWithAdmittedWorkers", emptyWithWorkers);
+            out.put("pumpsWithPendingInput", pendingInput);
+            out.put("meanFencedSlotsAtPump", occupiedSlots / (double)Math.max(1, pumps));
+            out.put("meanPumpIntervalMicros", intervalNanos / (1000d * Math.max(1, intervals)));
+            out.put("maxPumpIntervalMicros", maxIntervalNanos / 1000d);
+            out.put("pumpIntervalsAbove3ms", intervalsAbove3ms);
+            out.put("fenceChecks", fenceChecks);
+            out.put("signaledFenceChecks", readyFences);
+            return out;
+        }
+    }
 
     private static final class Slot {
         int input,output,usedColumns;
@@ -92,22 +147,32 @@ public final class LodGpuNoise {
 
     public static boolean available(){return ENABLED&&!failed&&Config.lodGpuWork!=0;}
     static boolean failed(){return failed;}
-    static int batchColumns(){return Config.lodGpuWork==0?0:highWork()?MAX_COLUMNS:128;}
-    private static boolean highWork(){return Config.lodGpuWork==2||LodLoading.turbo();}
+    static boolean hasPending(){return !pendingHigh.isEmpty()||!pending.isEmpty();}
+    static int batchColumns(){
+        if(Config.lodGpuWork==0)return 0;
+        if(LodLoading.turbo()||LodManager.isLoadingCoverage())return MAX_COLUMNS;
+        if(highWork()||LodManager.burstGpuAim())return HIGH_WORK_COLUMNS;
+        return LodManager.activeGpuAim()?256:128;
+    }
+    private static boolean highWork(){return Config.lodGpuWork==2||LodLoading.turbo()||LodManager.acceleratedGpuAim();}
     /** Compile once during ordinary client startup, before an interactive world needs density work. */
     public static void prepare(){
         if(!available()||program!=0)return;
         try{initialize();}catch(Throwable error){reject("kernel initialization: "+error);}
     }
     public static void reject(String reason){failed=true;status="cpu-fallback: "+reason;System.err.println("[Claritas GPU noise] "+status);}
-    static void submit(int requestEpoch,LodSparseTerrain terrain,Completion completion){
+    static void submit(int requestEpoch,ColumnBatch terrain,Completion completion){
         // The caller owns one of LodGenerator's bounded sparse admission tickets.
         // A successful completion owns one batch reference until its worker finishes.
-        pending.add(new Request(requestEpoch,terrain,completion));
+        Request req=new Request(requestEpoch,terrain,completion,COALESCE_SMALL_BATCHES?System.nanoTime():0);
+        if(terrain.columns()<=32)pendingHigh.add(req);
+        else pending.add(req);
     }
     public static Map<String,Object> snapshot(){
         Map<String,Object> out=new LinkedHashMap<>();out.put("status",ENABLED&&Config.lodGpuWork==0?"cpu-only":status);out.put("workPolicy",Config.lodGpuWork);out.put("submitted",submitted);out.put("completed",completed);
-        out.put("columns",columns);out.put("dispatches",dispatches);out.put("pending",pending.size());out.put("cancelled",cancelled);
+        out.put("columns",columns);out.put("dispatches",dispatches);out.put("pending",pendingHigh.size()+pending.size());out.put("cancelled",cancelled);
+        out.put("dispatchesBelow32Columns",smallDispatches);
+        out.put("coalesceSmallBatches",COALESCE_SMALL_BATCHES);out.put("coalescedPumps",coalescedPumps);
         out.put("maxPumpMicros",maxPumpNanos/1000d);out.put("readbackMicros",readbackNanos/1000d);
         out.put("compileMicros",compileNanos/1000d);out.put("maxReadbackMicros",maxReadbackNanos/1000d);out.put("maxDispatchMicros",maxDispatchNanos/1000d);
         out.put("readbackBatchesAllocated",readbacks.created);out.put("readbackBatchCopies",readbackCopies);
@@ -115,6 +180,7 @@ public final class LodGpuNoise {
         out.put("readbackPolicy",persistent?"fenced-persistent-map":"fenced-buffer-read");
         out.put("uploadPolicy","fenced-buffer-upload");
         out.put("inputBytesPerColumn",INPUT_COLUMN_BYTES);
+        if (speedupProbe != null) out.put("speedupPump", speedupProbe.snapshot());
         out.put("maxBatchColumns",batchColumns());out.put("storageBatchColumns",MAX_COLUMNS);out.put("maxInFlightBatches",slots.length);return out;
     }
     /** Client GL thread only. No glFinish, nonzero fence waits or reads of unfinished output. */
@@ -126,7 +192,10 @@ public final class LodGpuNoise {
         if(maxColumns==0)drain(CPU_ONLY);
         int inFlight = 0;
         for (Slot slot : slots) if (slot.fence != null) ++inFlight;
-        boolean hasInput = !pending.isEmpty();
+        boolean hasInput = hasPending();
+        SpeedupProbe probe = LodLoading.turbo() ? speedupProbe : null;
+        if (probe != null) probe.observe(hasInput, inFlight);
+        else if (speedupProbe != null) speedupProbe.lastPumpNanos = 0;
         if (inFlight == 0 && !hasInput && (!failed || modelBuffer == 0)) return 0;
         if(!GLContext.getCapabilities().OpenGL43){reject("OpenGL 4.3 unavailable");drain(new IllegalStateException(status));return 0;}
         long begin=System.nanoTime();State state=null;
@@ -135,8 +204,10 @@ public final class LodGpuNoise {
             if(program==0)initialize();
             for(Slot slot:slots)if(slot.fence!=null){
                 int result=glClientWaitSync(slot.fence,0,0);
+                if (probe != null) ++probe.fenceChecks;
                 if(result==GL_WAIT_FAILED)throw new IllegalStateException("Noise completion fence failed");
                 if(result!=GL_ALREADY_SIGNALED&&result!=GL_CONDITION_SATISFIED)continue;
+                if (probe != null) ++probe.readyFences;
                 ReadbackBatch batch=readbacks.tryBorrow();
                 if(batch==null){++readbackDeferrals;continue;}
                 try{
@@ -145,11 +216,28 @@ public final class LodGpuNoise {
                     readback(slot,batch);
                 }finally{batch.release();}
             }
-            int dispatched=0,limit=maxColumns==MAX_COLUMNS?slots.length:1;
+            int dispatched=0,limit=(LodLoading.turbo()||LodManager.isLoadingCoverage())?slots.length
+                    :(highWork()||LodManager.burstGpuAim())?2:1;
+            // Slots already hold up to MAX_COLUMNS columns. When recovering, send
+            // one coalesced survey packet, without a new queue, an
+            // additional dispatch, or more than 128 completions.
+            boolean packing=maxColumns==128&&LodManager.packSurvey();
             if(maxColumns!=0){
-                for(Slot slot:slots)if(slot.fence==null&&!pending.isEmpty()){
+                for(Slot slot:slots)if(slot.fence==null&&hasPending()){
+                    if(COALESCE_SMALL_BATCHES&&!LodLoading.turbo()&&!LodManager.activeGpuAim()&&waitForMoreColumns()){
+                        ++coalescedPumps;
+                        break;
+                    }
                     if(state==null)state=new State();
-                    fill(slot,maxColumns);if(slot.usedColumns!=0){dispatch(slot);if(++dispatched>=limit)break;}
+                    fill(slot,packing?HIGH_WORK_COLUMNS:maxColumns,packing?128:MAX_COLUMNS);
+                    if(slot.usedColumns!=0){
+                        dispatch(slot);
+                        if(packing&&slot.usedColumns>maxColumns){
+                            ++packingDispatches;
+                            packingColumns+=slot.usedColumns-maxColumns;
+                        }
+                        if(++dispatched>=limit)break;
+                    }
                 }
             }
             // The display swap will not flush commands until the next presented frame.
@@ -160,8 +248,22 @@ public final class LodGpuNoise {
         }finally{
             if(state!=null)state.restore();
             maxPumpNanos=Math.max(maxPumpNanos,System.nanoTime()-begin);
+            LodWorkTrace.end(LodWorkTrace.Op.GPU_NOISE,begin);
         }
         return System.nanoTime()-begin;
+    }
+
+    /** Use the next frame's pump when a young batch would occupy under half a workgroup. */
+    private static boolean waitForMoreColumns(){
+        if(!pending.isEmpty())return false;
+        Request oldest=pendingHigh.peek();
+        if(oldest==null||System.nanoTime()-oldest.queuedNanos>=COALESCE_NANOS)return false;
+        int queuedColumns=0;
+        for(Request request:pendingHigh){
+            queuedColumns+=request.terrain.columns();
+            if(queuedColumns>=COALESCE_COLUMNS)return false;
+        }
+        return true;
     }
 
     private static void readback(Slot slot, ReadbackBatch batch){
@@ -188,7 +290,7 @@ public final class LodGpuNoise {
                 ++cancelled;
                 request.completion.accept(null,0,CANCELLED);
             }
-            offset+=request.terrain.columns*52;
+            offset+=request.terrain.columns()*52;
         }
         long elapsed=System.nanoTime()-begin;
         readbackNanos+=elapsed;
@@ -216,19 +318,28 @@ public final class LodGpuNoise {
         int buffer=GpuBufferBudget.create(GpuMemoryLedger.Kind.LOD_COMPUTE,GL_SHADER_STORAGE_BUFFER,bytes,GL_STREAM_DRAW);
         if(buffer==0)throw new IllegalStateException("Compute storage admission deferred");return buffer;
     }
-    private static void fill(Slot slot,int maxColumns){
+    private static void fill(Slot slot,int maxColumns,int maxJobs){
         slot.usedColumns=0;slot.upload.clear();
-        Request request;
-        while((request=pending.peek())!=null){
-            if(request.epoch!=epoch){pending.poll();++cancelled;request.completion.accept(null,0,CANCELLED);continue;}
-            if(slot.usedColumns+request.terrain.columns>maxColumns)break;
-            pending.poll();slot.requests.add(request);LodSparseTerrain terrain=request.terrain;
-            if(modelBuffer==0){modelBuffer=allocate(MODEL_BYTES);glBufferSubData(GL_SHADER_STORAGE_BUFFER,0,terrain.model.packed.duplicate());}
-            for(int col=0;col<terrain.columns;++col)
-                slot.upload.putInt(terrain.originX[col]).putInt(terrain.originZ[col]).putInt(terrain.localX[col]).putInt(terrain.localZ[col]);
-            slot.usedColumns+=terrain.columns;++submitted;
-        }
+        // Prioritize foreground L0/L1/L2 & sparse chunks while reserving room for at least
+        // one coarse tile batch (L3+) per dispatch so neither foreground nor horizon starves.
+        int reserve=!pending.isEmpty()?(maxColumns>=384?Math.min(256,maxColumns-128):Math.min(128,maxColumns/2)):0;
+        fillFrom(slot,pendingHigh,maxColumns-reserve,maxJobs);
+        fillFrom(slot,pending,maxColumns,maxJobs);
+        if(slot.usedColumns<maxColumns&&slot.requests.size()<maxJobs)fillFrom(slot,pendingHigh,maxColumns,maxJobs);
         slot.upload.flip();
+    }
+    private static void fillFrom(Slot slot,ConcurrentLinkedQueue<Request> queue,int colLimit,int maxJobs){
+        Request request;
+        while((request=queue.peek())!=null){
+            if(request.epoch!=epoch){queue.poll();++cancelled;request.completion.accept(null,0,CANCELLED);continue;}
+            int cols=request.terrain.columns();
+            if(slot.usedColumns>0&&(slot.usedColumns+cols>colLimit||slot.requests.size()>=maxJobs))break;
+            if(cols>MAX_COLUMNS)throw new IllegalStateException("Oversized GPU noise batch "+cols);
+            queue.poll();slot.requests.add(request);ColumnBatch terrain=request.terrain;
+            if(modelBuffer==0){modelBuffer=allocate(MODEL_BYTES);glBufferSubData(GL_SHADER_STORAGE_BUFFER,0,terrain.model().packed.duplicate());}
+            terrain.writeInputs(slot.upload);
+            slot.usedColumns+=cols;++submitted;
+        }
     }
     private static void dispatch(Slot slot){
         long begin=System.nanoTime();
@@ -249,22 +360,31 @@ public final class LodGpuNoise {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,slot.input);glBufferSubData(GL_SHADER_STORAGE_BUFFER,0,slot.upload);
         glUseProgram(program);glUniform1i(countUniform,slot.usedColumns);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,modelBuffer);glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,slot.input);glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,slot.output);
-        glDispatchCompute((slot.usedColumns+63)/64,4,1);
-        glMemoryBarrier(persistent?GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT:GL_BUFFER_UPDATE_BARRIER_BIT);
+        makamys.neodymium.benchmark.RendererGpuProfiler.Span timing=makamys.neodymium.benchmark.RendererGpuProfiler.begin("lod-density-noise");
+        try {
+            glDispatchCompute((slot.usedColumns+63)/64,4,1);
+            glMemoryBarrier(persistent?GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT:GL_BUFFER_UPDATE_BARRIER_BIT);
+        }finally{makamys.neodymium.benchmark.RendererGpuProfiler.end(timing);}
         slot.fence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
         if(slot.fence==null)throw new IllegalStateException("Noise fence unavailable");
         columns+=slot.usedColumns;++dispatches;
+        if(slot.usedColumns<COALESCE_COLUMNS)++smallDispatches;
         maxDispatchNanos=Math.max(maxDispatchNanos,System.nanoTime()-begin);
     }
     /** GL-thread world transition. Old worker callbacks must still release their admission ticket. */
     public static void reset(int newEpoch){
         if(!ENABLED)return;
+        if (speedupProbe != null) speedupProbe = new SpeedupProbe();
         epoch=newEpoch;
         if(!GLContext.getCapabilities().OpenGL43){failed=true;status="cpu-fallback: OpenGL 4.3 unavailable";drain(CANCELLED);return;}
         State state=new State();
         try{release();drain(CANCELLED);}finally{state.restore();}
     }
-    private static void drain(Throwable error){Request request;while((request=pending.poll())!=null){++cancelled;request.completion.accept(null,0,error);}}
+    private static void drain(Throwable error){
+        Request request;
+        while((request=pendingHigh.poll())!=null){++cancelled;request.completion.accept(null,0,error);}
+        while((request=pending.poll())!=null){++cancelled;request.completion.accept(null,0,error);}
+    }
     private static void release(){
         for(Slot slot:slots){
             if(slot.fence!=null){glDeleteSync(slot.fence);slot.fence=null;}

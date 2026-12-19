@@ -48,6 +48,8 @@ public class GPUMemoryManager {
     private final List<Mesh> sentMeshes = new ArrayList<>();
 
     private long bufferSizeBytes;
+    static final boolean BENCHMARK_POOL_USAGE=Boolean.getBoolean("btw.benchmark.auto");
+    long peakUploadedEnd,peakCapacityAtUpload;
     private long trackedVertexBytes;
     private final long maxBufferSizeBytes;
     public final boolean shortPositions;
@@ -157,7 +159,7 @@ public class GPUMemoryManager {
     public GPUMemoryManager(int managerIndex, int pass, int drawMode, int verticesPerPolygon,boolean shortPositions) throws Exception {
         this.maxBufferSizeBytes=BUFFER_SIZE_BYTES[pass];
         this.bufferSizeBytes=makamys.neodymium.config.Config.lodEnabled && makamys.neodymium.config.Config.lodOptimize
-                ?Math.min(maxBufferSizeBytes,32*MEGABYTE):maxBufferSizeBytes;
+                ?Math.min(maxBufferSizeBytes,2*MEGABYTE):maxBufferSizeBytes;
         this.shortPositions=shortPositions;
         this.vertexStride=shortPositions?24:Neodymium.renderer.getStride();
 
@@ -218,6 +220,10 @@ public class GPUMemoryManager {
 
         if (mesh.gpuStatus == GPUStatus.UNSENT) {
             uploadMeshToVBO(mesh, nextBase);
+            if(BENCHMARK_POOL_USAGE){
+                peakUploadedEnd=Math.max(peakUploadedEnd,nextBase+size);
+                peakCapacityAtUpload=Math.max(peakCapacityAtUpload,bufferSizeBytes);
+            }
 
             if (insertIndex == -1) {
                 sentMeshes.add(mesh);

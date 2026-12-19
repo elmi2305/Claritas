@@ -21,7 +21,20 @@ public class LodFaceRegionCheck {
                 float[] b=i%17==0?null:new float[]{bx,by,bz,bx+.125f+random.nextInt(32),by+.125f+random.nextInt(32),bz+.125f+random.nextInt(32)};
                 boxes.add(new Box(b,ax,az));region.include(b,ax,az);
             }
+            LodFaceRegion combined=new LodFaceRegion();combined.reset(x,y,z,true);
+            for(int g=0;g<5;++g){
+                List<Box> group=boxes.subList(g*6,g*6+6);
+                double priorX=x+random.nextGaussian(),priorY=y+random.nextGaussian(),priorZ=z+random.nextGaussian();
+                LodFaceRegion local=new LodFaceRegion();local.reset(priorX,priorY,priorZ,true);
+                for(Box box:group)local.include(box.b,box.x,box.z);
+                if(!local.contains(x,y,z)){
+                    local.reset(x,y,z,true);
+                    for(Box box:group)local.include(box.b,box.x,box.z);
+                }
+                combined.intersect(local);
+            }
             for(int i=0;i<300;++i){double px=x+random.nextGaussian(),py=y+random.nextGaussian(),pz=z+random.nextGaussian();
+                if(combined.contains(px,py,pz)!=region.contains(px,py,pz))throw new AssertionError("Group intersection differs from direct mesh scan");
                 if(!region.contains(px,py,pz))continue;++accepted;
                 for(Box box:boxes){if(mask(box,x,y,z)!=mask(box,px,py,pz))throw new AssertionError("Changed face mask inside cached region");++checked;}
             }
@@ -31,6 +44,9 @@ public class LodFaceRegionCheck {
         stationary.reset(24,65,32,false);
         if(!stationary.contains(24,65,32)||stationary.contains(24.001,65,32))
             throw new AssertionError("A stationary rebuild reused the preceding movement interval");
-        System.out.println("PASS: "+checked+" face masks unchanged across "+accepted+" accepted cameras and mixed mesh origins");
+        LodFaceRegion combined=new LodFaceRegion();combined.reset(24,65,32,true);combined.intersect(stationary);
+        if(!combined.contains(24,65,32)||combined.contains(Math.nextUp(24d),65,32))
+            throw new AssertionError("An exact-only group authorized movement");
+        System.out.println("PASS: 600000 intersections match direct scans; "+checked+" face masks unchanged across "+accepted+" accepted cameras and mixed mesh origins");
     }
 }

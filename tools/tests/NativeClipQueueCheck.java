@@ -143,7 +143,7 @@ public class NativeClipQueueCheck {
         try {
             clip=MixinRenderGlobal.class.getDeclaredMethod("claritas$clip",ICamera.class,float.class,CallbackInfo.class);clip.setAccessible(true);
             View view=blank(View.class);Camera camera=new Camera();Section[] sections=new Section[4096];
-            for(int i=0;i<sections.length;i++){Section s=blank(Section.class);s.skipRenderPass=new boolean[4];s.rendererBoundingBox=blank(AxisAlignedBB.class);s.rendererBoundingBox.minX=i-2048;s.rendererBoundingBox.maxX=i-2032;sections[i]=s;}
+            for(int i=0;i<sections.length;i++){Section s=blank(Section.class);s.skipRenderPass=new boolean[4];s.rendererBoundingBox=blank(AxisAlignedBB.class);s.rendererBoundingBox.minX=i-2048;s.rendererBoundingBox.maxX=i-2032;s.chunkIndex=(i*97)%sections.length;sections[i]=s;}
             NativeClipQueue<WorldRenderer> queue=new NativeClipQueue<>();set(view,"claritas$dirtyClips",queue);set(view,"worldRenderers",sections);set(view,"claritas$lastView",new double[27]);set(view,"claritas$fullClip",true);
             set(view,"sortedWorldRenderers",sections);
             check(view,sections,camera);long initial=stat(view,"claritas$clipFullPasses");
@@ -151,7 +151,7 @@ public class NativeClipQueueCheck {
             if(stat(view,"claritas$clipFullPasses")!=initial||Arrays.stream(sections).mapToInt(s->s.calls).sum()!=sections.length)throw new AssertionError("Unchanged view/sections were rescanned");
             Field statsField=MixinRenderGlobal.class.getDeclaredField("claritas$sectionStats");statsField.setAccessible(true);
             NativeSectionStats<?> stats=(NativeSectionStats<?>)statsField.get(view);
-            if(stats.fullPasses!=1||stats.sectionVisits!=sections.length)throw new AssertionError("Unchanged native statistics repeated full scans");
+            if(!stats.indexed()||stats.fullPasses!=1||stats.sectionVisits!=sections.length)throw new AssertionError("Stable indices did not reuse native statistics");
             Random random=new Random(87102891);int notifications=0;
             for(int step=0;step<1000;step++){
                 Section s=sections[random.nextInt(sections.length)];s.empty=random.nextBoolean();s.skipRenderPass[0]=s.empty;s.rendererBoundingBox.minX=random.nextInt(300)-150;s.rendererBoundingBox.maxX=s.rendererBoundingBox.minX+16;s.isInFrustum=false;
@@ -161,13 +161,18 @@ public class NativeClipQueueCheck {
                 if(step%50==0){camera.boundary=random.nextInt(200)-100;++camera.revision;check(view,sections,camera);}
             }
             if(stat(view,"claritas$clipDirtyVisits")!=notifications)throw new AssertionError("Unchanged-view clipping touched unrelated sections");
-            Section replaced=blank(Section.class);replaced.skipRenderPass=new boolean[4];replaced.rendererBoundingBox=blank(AxisAlignedBB.class);sections[0]=replaced;view.claritas$queueClip(replaced);
+            Section oldSection=sections[0], replaced=blank(Section.class);replaced.skipRenderPass=new boolean[4];replaced.rendererBoundingBox=blank(AxisAlignedBB.class);replaced.chunkIndex=oldSection.chunkIndex;sections[0]=replaced;view.claritas$queueClip(replaced);
             Method reset=MixinRenderGlobal.class.getDeclaredMethod("claritas$resetClips",CallbackInfo.class);reset.setAccessible(true);reset.invoke(view,new CallbackInfo("reset",false));
             if(queue.size()!=0)throw new AssertionError("Teardown retained old section/world references before any later frame");check(view,sections,camera);
             if(queue.size()!=0||replaced.calls!=1)throw new AssertionError("Reset/full scan failed to cover new sections and clear old queue");
+            long visitsBeforeStale=stats.sectionVisits;
+            view.claritas$queueClip(oldSection);
+            view.claritas$updateStats();
+            if(stats.sectionVisits!=visitsBeforeStale)throw new AssertionError("An old renderer with a reused index changed the counts");
             // Translucent-only sections still participate in clipping and command
             // invalidation, but their visibility cannot change the opaque counts.
             Section translucent=sections[2048];
+            translucent.chunkIndex=0;
             translucent.empty=false;translucent.skipRenderPass[0]=true;
             translucent.rendererBoundingBox.minX=0;translucent.rendererBoundingBox.maxX=16;
             Section[] onlyTranslucent={translucent};
@@ -180,6 +185,12 @@ public class NativeClipQueueCheck {
                 throw new AssertionError("Translucent clipping lost draw invalidation or queued opaque statistics");
             translucent.skipRenderPass[0]=false;view.claritas$queueClip(translucent);
             check(view,onlyTranslucent,camera);
+            NativeSectionStats<Section> irregular=new NativeSectionStats<>(s->s.chunkIndex);
+            Section[] duplicateIndices={replaced,translucent};
+            irregular.refresh(duplicateIndices,s->1);
+            irregular.opaqueVisibilityChanged(translucent,true);
+            if(irregular.indexed()||irregular.loaded()!=2||irregular.count(1)!=1||irregular.count(2)!=1)
+                throw new AssertionError("Duplicate indices lost identity-based statistics");
             if(view.renderersBeingClipped!=1)throw new AssertionError("Opaque rebuild did not update statistics");
             camera.boundary=0;++camera.revision;
             clip.invoke(view,camera,0f,new CallbackInfo("clip",true));

@@ -1,6 +1,7 @@
 import net.fabricmc.loom.api.processor.MinecraftJarProcessor
 import net.fabricmc.loom.api.processor.ProcessorContext
 import net.fabricmc.loom.api.processor.SpecContext
+import net.fabricmc.loom.task.AbstractRunTask
 
 import java.nio.file.Files
 import java.nio.file.Paths
@@ -12,8 +13,26 @@ plugins {
 }
 
 archivesBaseName = project.archives_base_name
-version = project.mod_version
+def commonRendererComparison = project.hasProperty('commonRendererComparison')
+def upstreamReference = project.hasProperty('upstreamReference')
+if (upstreamReference && !commonRendererComparison) {
+    throw new GradleException('Launch upstream through tools/benchmark.ps1')
+}
+def upstreamSource = file('.local/upstream-neodymium-5.1/src/main')
+version = upstreamReference ? '0.5.1' : project.mod_version
 group = project.maven_group
+
+if (commonRendererComparison) {
+    layout.buildDirectory.set(layout.projectDirectory.dir(upstreamReference ? 'build/comparison-upstream' : 'build/comparison-claritas'))
+    sourceSets.main {
+        if (upstreamReference) {
+            java.setSrcDirs([new File(upstreamSource, 'java')])
+            resources.setSrcDirs([new File(upstreamSource, 'resources')])
+        }
+        java.srcDir 'tools/comparison/java'
+        resources.srcDir 'tools/comparison/resources'
+    }
+}
 
 repositories {
     maven {
@@ -36,7 +55,8 @@ repositories {
 
 loom {
     setIntermediaryUrl('https://maven.legacyfabric.net/net/legacyfabric/intermediary/%1$s/intermediary-%1$s-v2.jar');
-    accessWidenerPath = file('src/main/resources/neodymium.accesswidener')
+    accessWidenerPath = upstreamReference ? new File(upstreamSource, 'resources/neodymium.accesswidener')
+            : file('src/main/resources/neodymium.accesswidener')
     addMinecraftJarProcessor(
             BTWJarReplacer, "BTWJarReplacer", projectDir.toString()
     )
@@ -72,6 +92,7 @@ dependencies {
     implementation group: 'it.unimi.dsi', name: 'fastutil', version: '8.5.12'
 
     implementation 'org.apache.commons:commons-lang3:3.13.0'
+    if (upstreamReference) implementation 'com.typesafe:config:1.4.5'
 
     implementation 'com.typesafe:config:1.4.5'
 }
@@ -97,8 +118,12 @@ configurations.all {
 
 processResources {
     inputs.property "version", project.version
+    inputs.property 'commonRendererComparison', commonRendererComparison
     filesMatching("fabric.mod.json") {
         expand "version": project.version
+        if (commonRendererComparison) {
+            filter { line -> line.replace('"neodymium.mixin.json"', '"neodymium.mixin.json", "claritas-comparison.mixins.json"') }
+        }
     }
 }
 
@@ -108,6 +133,74 @@ tasks.withType(JavaCompile).configureEach {
 
 java {
     withSourcesJar()
+}
+
+// The development harness always uses this project's runClient task.
+tasks.withType(AbstractRunTask).configureEach {
+    if (project.hasProperty('benchmarkRun') || project.hasProperty('visualRun')) {
+        if (!commonRendererComparison) jvmArgs '-Dbtw.benchmark.auto=true'
+        // A decorated 1080p window can be clamped by the desktop work area.
+        jvmArgs '-Dorg.lwjgl.opengl.Window.undecorated=true'
+        jvmArgs "-Dbtw.benchmark.visualOnly=${project.hasProperty('visualRun')}"
+        jvmArgs "-Dbtw.benchmark.visualCache=${project.hasProperty('visualRun') && project.hasProperty('visualCache')}"
+        if (project.hasProperty('visualCacheNamespace')) {
+            jvmArgs "-Dbtw.benchmark.visualCacheNamespace=${project.property('visualCacheNamespace')}"
+        }
+        jvmArgs "-Dbtw.benchmark.audio=${project.hasProperty('benchmarkAudio') ? project.property('benchmarkAudio') : 'false'}"
+    }
+    def launchProperties = [
+        terrainLod: 'btw.terrainLod', terrainLodRadius: 'btw.terrainLod.radius',
+        lodQuality: 'btw.terrainLod.quality', lodSatelliteDetail: 'btw.terrainLod.satelliteDetail', worldCurvature: 'btw.terrainLod.curvature', worldCurvatureStrength: 'btw.terrainLod.curvatureStrength', indexedLod: 'btw.terrainLod.indexed',
+        blockyOptimizations: 'btw.terrainLod.optimize', surfaceGenerator: 'btw.terrainLod.surfaceGenerator',
+        validateSurfaceSamples: 'btw.terrainLod.validateSurfaceSamples', neodymium: 'btw.neodymium',
+        coreOptimizations: 'btw.neodymium.optimize', indexedTerrain: 'btw.neodymium.indexedQuads',
+        neodymiumIndirect: 'btw.neodymium.indirect', nativePipeline: 'btw.neodymium.pipeline',
+        profileRenderer: 'btw.renderer.profile', lodGlDiagnostics: 'neodymium.lod.debugGl',
+        lodWorkDiagnostics: 'neodymium.lod.debugWork', seedPipelineDiagnostics: 'neodymium.lod.debugSeedPipeline', slicedSelection: 'neodymium.lod.slicedSelection',
+        lodScreenComposite: 'neodymium.lod.screenComposite',
+        stageLongJumps: 'neodymium.benchmark.stageLongJumps',
+        stableGlobeDetail: 'neodymium.lod.stableGlobeDetail',
+        lodZoomedEntities: 'neodymium.lod.zoomedEntities',
+        lodZoomedEntityMinPixels: 'neodymium.lod.zoomedEntityMinPixels',
+        gpuBudgetMiB: 'neodymium.gpuBudgetMiB', frameWorkBudgetMicros: 'neodymium.lod.frameWorkBudgetMicros', frustumRegions: 'neodymium.lod.frustumRegions',
+        asyncSoundCommands: 'neodymium.asyncSoundCommands', gpuNoise: 'neodymium.lod.gpuNoise', verifyGpuNoise: 'neodymium.lod.verifyGpuNoise',
+        lodGpuWork: 'neodymium.lod.gpuWork', lodThreads: 'neodymium.lod.threads',
+        benchmarkHalfTerrainZoom: 'neodymium.lod.benchmarkHalfTerrainZoom',
+        benchmarkBatchThinDraws: 'neodymium.lod.benchmarkBatchThinDraws',
+        deferQuadMaterials: 'neodymium.lod.deferQuadMaterials', joinHorizonOccluders: 'neodymium.lod.joinHorizonOccluders',
+        partialHorizonProofs: 'neodymium.lod.partialHorizonProofs',
+        motionHorizonProofs: 'neodymium.lod.motionHorizonProofs',
+        finishCoarseRefinement: 'neodymium.lod.finishCoarseRefinement',
+        rasterCoarseCanopies: 'neodymium.lod.rasterCoarseCanopies',
+        intersectFaceRegions: 'neodymium.lod.intersectFaceRegions',
+        nativeColumnGrid: 'neodymium.lod.nativeColumnGrid',
+        benchmarkVisibleRefinementOrder: 'neodymium.lod.benchmarkVisibleRefinementOrder',
+        coalesceSeedBatches: 'neodymium.lod.coalesceSeedBatches',
+        indexSavedRegions: 'neodymium.lod.indexSavedRegions',
+        directIndexedSeeds: 'neodymium.lod.directIndexedSeeds',
+        localZoomBranches: 'neodymium.lod.localZoomBranches',
+        viewportZoomAdvance: 'neodymium.lod.viewportZoomAdvance',
+        zoomTimeline: 'neodymium.lod.zoomTimeline',
+        lodLoadingFog: 'neodymium.lod.loadingFog', lodLoadingSpeed: 'neodymium.lod.loadingSpeed'
+    ]
+    launchProperties.each { property, systemProperty ->
+        if (project.hasProperty(property)) jvmArgs "-D${systemProperty}=${project.property(property)}"
+    }
+    if (project.hasProperty('clientHeap')) jvmArgs "-Xmx${project.property('clientHeap')}"
+    if (project.hasProperty('startupJfr')) {
+        if (!project.hasProperty('visualRun')) throw new GradleException('startupJfr requires visualRun; keep profiling out of FPS comparisons')
+        int seconds = project.hasProperty('startupJfrSeconds') ? project.property('startupJfrSeconds').toString().toInteger() : 60
+        if (seconds < 10 || seconds > 600) throw new GradleException('startupJfrSeconds must be 10..600')
+        def recording = file(project.property('startupJfr')).absolutePath.replace('\\', '/')
+        jvmArgs "-XX:StartFlightRecording=name=ClaritasStartup,settings=profile,duration=${seconds}s,dumponexit=true,filename=${recording}"
+    }
+    if (project.hasProperty('clientGc')) {
+        def gc = project.property('clientGc').toString()
+        if (gc == 'z') jvmArgs '-XX:+UseZGC'
+        else if (gc == 'g1') jvmArgs '-XX:+UseG1GC'
+        else if (gc != 'default') throw new GradleException('clientGc must be default, g1 or z')
+    }
+    jvmArgs "-XX:ErrorFile=${file('run/benchmarks/hs_err_pid%p.log').absolutePath}"
 }
 tasks.withType(JavaCompile).configureEach {
     options.compilerArgs += [
@@ -137,6 +230,19 @@ tasks.named("sourcesJar", Jar) {
 remapJar {
     dependsOn shadowJar
     input.set shadowJar.archiveFile.get()
+    // Optional local playtests are normal remaps, never a publication or
+    // installation. Distinct labels keep successive QA artifacts immutable.
+    if (project.hasProperty('claritasPlaytest')) {
+        def label = project.property('claritasPlaytest')
+        if (upstreamReference || !(label ==~ /[a-z0-9][a-z0-9-]{0,47}/))
+            throw new GradleException('Expected a local Claritas playtest label')
+        archiveClassifier.set(label)
+        destinationDirectory.set(layout.projectDirectory.dir('dist'))
+        doFirst {
+            if (archiveFile.get().asFile.exists())
+                throw new GradleException('Choose a fresh playtest label; this artifact already exists')
+        }
+    }
 }
 
 loom {

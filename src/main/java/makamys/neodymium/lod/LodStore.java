@@ -45,7 +45,8 @@ public final class LodStore {
     /** Called when a region is created and needs to be loaded from disk (or marked loaded). */
     private final Consumer<Region> regionLoader;
     private final boolean flatFallback;
-    int maxLevel = MAX_LEVEL;
+    private final boolean clipWorld;
+    int maxLevel = PRESET_MAX_LEVEL;
 
     // Scratch for sample pyramids (levels 0..4)
     private final short[][] pyrH = new short[5][];
@@ -60,8 +61,13 @@ public final class LodStore {
     private final byte[][] pyrK = new byte[5][];
 
     public LodStore(Consumer<Region> regionLoader, boolean flatFallback) {
+        this(regionLoader,flatFallback,false);
+    }
+
+    LodStore(Consumer<Region> regionLoader, boolean flatFallback, boolean clipWorld) {
         this.regionLoader = regionLoader;
         this.flatFallback = flatFallback;
+        this.clipWorld = clipWorld;
         for (int l = 0; l <= 4; l++) {
             int n = 16 >> l;
             pyrH[l] = new short[n * n];
@@ -85,12 +91,22 @@ public final class LodStore {
         LodTile t = tiles.get(key);
         if (t == null) {
             t = new LodTile(level, tx, tz);
+            initializeWorldEdge(t);
             tiles.put(key, t);
             Region r = regionFor(level, tx, tz);
             r.tiles.add(t);
         }
         t.lastUsedMs = now;
         return t;
+    }
+
+    private void initializeWorldEdge(LodTile tile) {
+        int size=tileSizeBlocks(tile.level);
+        tile.worldEdge=clipWorld&&LodWorldBounds.needsClipping(tile.tx*size,tile.tz*size,size);
+        if(!tile.worldEdge)return;
+        for(int i=0;i<CELL_COUNT;++i)
+            if(LodWorldBounds.isOuterCell(tile.level,tile.tx,tile.tz,i))
+                tile.setCell(i,0,0,0,0,0,(byte)(LodTile.KNOWN|LodTile.CENTER));
     }
 
     /**
@@ -113,14 +129,14 @@ public final class LodStore {
                 int pi = (oj + j / 2) * CELLS + oi + i / 2;
                 if ((p.flags[pi] & LodTile.KNOWN) == 0)
                     continue;
-                t.setCell(ci, p.height[pi], p.color[pi], p.aux[pi], p.topState[pi], p.sideState[pi], LodTile.KNOWN);
-                t.setGround(ci, p.ground[pi], p.groundColor[pi]);
-                t.detached[ci] = p.detached[pi];
+                t.setCell(ci, p.height[pi], p.color[pi], p.aux[pi], p.topState[pi], p.sideStateAt(pi), LodTile.KNOWN);
+                t.setGround(ci, p.groundAt(pi), p.groundColorAt(pi));
+                t.setDetached(ci,p.detachedAt(pi));
                 // As good as the parent cell: an exact parent cell is about a stride-2 fill here; a smeared
                 // parent value (stride s up there) is a stride-2s one, so finer fills still replace it.
-                int ps = p.provStride[pi];
-                t.provStride[ci] = (byte) ((p.flags[pi] & LodTile.CENTER) != 0 ? LodTile.STRIDE_FROM_PARENT
-                        : ps == 0 ? 126 : Math.min(126, ps * 2));
+                int ps = p.provStrideAt(pi);
+                t.setProvStride(ci, (byte) ((p.flags[pi] & LodTile.CENTER) != 0 ? LodTile.STRIDE_FROM_PARENT
+                        : ps == 0 ? 126 : Math.min(126, ps * 2)));
                 changed++;
             }
         }
@@ -158,12 +174,119 @@ public final class LodStore {
 
     void applySample(LodSample s,int[] colors,int[] aux,short[] top,short[] side,short[] ground,int[] groundColor,
                      int minLevel,long now,boolean uniform){
+        applySample(s,colors,aux,top,side,ground,groundColor,minLevel,now,uniform,false);
+    }
+
+    void applySample(LodSample s,int[] colors,int[] aux,short[] top,short[] side,short[] ground,int[] groundColor,
+                     int minLevel,long now,boolean uniform,boolean quadrants){
+        if(clipWorld&&!LodWorldBounds.insideChunk(s.chunkX,s.chunkZ))return;
+        reduceInput(s,colors,aux,top,side,ground,groundColor,minLevel,uniform,quadrants);
+        applyPyramid(s,minLevel,now);
+    }
+
+    void reduceInput(LodSample s,int[] colors,int[] aux,short[] top,short[] side,short[] ground,int[] groundColor,
+                     int minLevel,boolean uniform,boolean quadrants){
         if(uniform&&minLevel>=4){
             boolean known=s.height[0]>0;
             pyrH[4][0]=known?s.height[0]:0;pyrC[4][0]=known?quantize(colors[0]):0;pyrA[4][0]=known?quantize(aux[0]):0;
             pyrT[4][0]=known?top[0]:0;pyrS[4][0]=known?side[0]:0;pyrG[4][0]=known?(short)Math.min(s.height[0],ground[0]):0;
             pyrGC[4][0]=known&&pyrG[4][0]<s.height[0]&&groundColor[0]!=0?quantize(groundColor[0]):0;pyrDetached[4][0]=0;pyrK[4][0]=0;
+        }else if(quadrants&&minLevel>=3){
+            // Identical 8x8 inputs reduce to the same quantized state. Do
+            // not approximate across quadrants: use the ordinary last pass.
+            for(int k=0;k<4;k++){
+                int i=(k&1)*8+(k>>1)*128;
+                boolean known=s.height[i]>0;
+                pyrH[3][k]=known?s.height[i]:0;
+                pyrC[3][k]=known?quantize(colors[i]):0;pyrA[3][k]=known?quantize(aux[i]):0;
+                pyrT[3][k]=known?top[i]:0;pyrS[3][k]=known?side[i]:0;
+                pyrG[3][k]=known?(short)Math.min(s.height[i],ground[i]):0;
+                pyrGC[3][k]=known&&pyrG[3][k]<s.height[i]&&groundColor[i]!=0?quantize(groundColor[i]):0;
+                pyrDetached[3][k]=0;pyrK[3][k]=0;
+            }
+            reducePyramid(4);
         }else buildPyramid(s, colors, aux, top, side, ground, groundColor);
+    }
+
+    // Dense contact layout is planar for bulk array copies. Each plane
+    // packs 1+4+16+64+256 cells from L4 down to L0. The short sparse
+    // worker format stays unchanged. The source sample remains attached
+    // for vegetation and authoritative replacement checks.
+    private void denseReduction(LodSparseReduction.Result p,boolean publish){
+        int count=p.trunks.length,at=0;
+        for(int l=4;l>=0;--l){
+            int n=pyrH[l].length;
+            move(pyrH[l],p.states,at,n,publish);
+            move(pyrT[l],p.states,count+at,n,publish);
+            move(pyrS[l],p.states,count*2+at,n,publish);
+            move(pyrG[l],p.states,count*3+at,n,publish);
+            move(pyrC[l],p.colors,at,n,publish);
+            move(pyrA[l],p.colors,count+at,n,publish);
+            move(pyrGC[l],p.colors,count*2+at,n,publish);
+            move(pyrK[l],p.trunks,at,n,publish);
+            move(pyrDetached[l],p.detached,at,n,publish);
+            at+=n;
+        }
+    }
+    private static void move(Object plane,Object packet,int at,int n,boolean publish){
+        if(publish)System.arraycopy(packet,at,plane,0,n);
+        else System.arraycopy(plane,0,packet,at,n);
+    }
+
+    void copyReduction(LodSparseReduction.Result p){
+        if(p.level==0){denseReduction(p,false);return;}
+        for(int l=p.level;l<=4;l++)for(int k=0;k<pyrH[l].length;k++){
+            int i=l==4?0:k+1;
+            p.states[4*i]=pyrH[l][k];p.states[4*i+1]=pyrT[l][k];
+            p.states[4*i+2]=pyrS[l][k];p.states[4*i+3]=pyrG[l][k];
+            p.colors[3*i]=pyrC[l][k];p.colors[3*i+1]=pyrA[l][k];p.colors[3*i+2]=pyrGC[l][k];
+            p.detached[i]=pyrDetached[l][k];
+        }
+    }
+
+    boolean applyReduction(LodSample s,int minLevel,long now,LodSparseReduction.Result p){
+        if(!p.valid(s,minLevel))return false;
+        if(p.level==0){
+            if(!clipWorld||LodWorldBounds.insideChunk(s.chunkX,s.chunkZ)){
+                denseReduction(p,true);
+                applyPyramid(s,minLevel,now);
+            }
+            return true;
+        }
+        if(clipWorld&&!LodWorldBounds.insideChunk(s.chunkX,s.chunkZ))return true;
+        for(int l=p.level;l<=4;l++)for(int k=0;k<pyrH[l].length;k++){
+            int i=l==4?0:k+1;
+            pyrH[l][k]=p.states[4*i];pyrT[l][k]=p.states[4*i+1];
+            pyrS[l][k]=p.states[4*i+2];pyrG[l][k]=p.states[4*i+3];
+            pyrC[l][k]=p.colors[3*i];pyrA[l][k]=p.colors[3*i+1];pyrGC[l][k]=p.colors[3*i+2];
+            // Trunk boxes survive only through L1.
+            pyrDetached[l][k]=p.detached[i];pyrK[l][k]=0;
+        }
+        applyPyramid(s,minLevel,now);
+        return true;
+    }
+
+    boolean applyTileBatch(LodTileBatch.Result r, long now) {
+        if (r.colorVersion != LodColors.version) return false;
+        LodTile t = get(r.level, r.tx, r.tz);
+        if (t == null || t.worldEdge) return false;
+        int changed = 0, edgeChanged = 0;
+        for (int n = 0; n < r.count; ++n) {
+            int ci = r.cellIdx[n] & 255;
+            if ((t.flags[ci] & LodTile.CENTER) != 0) continue;
+            t.setCell(ci, r.height[n], r.color[n], r.aux[n], r.topState[n], r.sideState[n],
+                    (byte) (LodTile.KNOWN | LodTile.CENTER));
+            t.setGround(ci, r.ground[n], r.groundColor[n]);
+            t.setDetached(ci, 0L);
+            t.setProvStride(ci, (byte) 0);
+            changed++;
+            if (isEdge(ci)) edgeChanged++;
+        }
+        if (changed > 0) markChanged(t, edgeChanged > 0, now);
+        return changed > 0;
+    }
+
+    private void applyPyramid(LodSample s,int minLevel,long now){
         int cx = s.chunkX, cz = s.chunkZ;
         int h4 = pyrH[4][0], c4 = pyrC[4][0];
         boolean hasSurface = h4 > 0 || pyrDetached[4][0] != 0;
@@ -219,11 +342,14 @@ public final class LodStore {
                 int ci = cj * CELLS + cI;
                 int mask = (1 << sub) - 1;
                 int offset = coarseSampleOffset(level), oldOffset = 1 << (sub - 1);
-                boolean center = (cx & mask) == offset && (cz & mask) == offset;
-                boolean legacy = !center && (t.flags[ci] & LodTile.LEGACY_CENTER) != 0
+                boolean clipped = t.worldEdge&&LodWorldBounds.clippedRepresentative(level,tx,tz,ci);
+                boolean center = clipped ? cx==LodWorldBounds.representative(level,tx,cI)
+                        && cz==LodWorldBounds.representative(level,tz,cj) : (cx & mask)==offset && (cz & mask)==offset;
+                boolean legacy = !clipped && !center && (t.flags[ci] & LodTile.LEGACY_CENTER) != 0
                         && (cx & mask) == oldOffset && (cz & mask) == oldOffset;
                 if (center || legacy) {
-                    if (writeExact(t, ci, 4, 0, legacy ? LodTile.LEGACY_CENTER : (byte) 0)) {
+                    byte representative=legacy?LodTile.LEGACY_CENTER:clipped?LodTile.CLIPPED_CENTER:0;
+                    if (writeExact(t, ci, 4, 0, representative)) {
                         changedCells++;
                         if (isEdge(ci)) edgeCells++;
                     }
@@ -242,8 +368,11 @@ public final class LodStore {
                     if (isEdge(ci)) edgeCells++;
                 }
             }
-            if (changedCells > 0)
+            if (changedCells > 0){
                 markChanged(t, edgeCells > 0, now);
+                if(level==3)t.noteRefinement(s.source,s.minLevel,now);
+                if(LodAimTrace.active!=null)LodAimTrace.active.sampledWrite(t,s);
+            }
         }
     }
 
@@ -263,14 +392,14 @@ public final class LodStore {
         byte f = (byte) (LodTile.KNOWN | LodTile.CENTER | pyrK[pl][k] | representative);
         int h = pyrH[pl][k], c = pyrC[pl][k], a = pyrA[pl][k];
         if (t.flags[ci] == f && t.height[ci] == h && t.color[ci] == c && t.aux[ci] == a
-                && t.topState[ci] == pyrT[pl][k] && t.sideState[ci] == pyrS[pl][k]
-                && t.ground[ci] == pyrG[pl][k] && t.groundColor[ci] == pyrGC[pl][k]
-                && t.detached[ci] == pyrDetached[pl][k])
+                && t.topState[ci] == pyrT[pl][k] && t.sideStateAt(ci) == pyrS[pl][k]
+                && t.groundAt(ci) == pyrG[pl][k] && t.groundColorAt(ci) == pyrGC[pl][k]
+                && t.detachedAt(ci) == pyrDetached[pl][k])
             return false;
         t.setCell(ci, h, c, a, pyrT[pl][k], pyrS[pl][k], f);
         t.setGround(ci, pyrG[pl][k], pyrGC[pl][k]);
-        t.detached[ci] = pyrDetached[pl][k];
-        t.provStride[ci] = 0;
+        t.setDetached(ci,pyrDetached[pl][k]);
+        t.setProvStride(ci, (byte) 0);
         return true;
     }
 
@@ -279,14 +408,15 @@ public final class LodStore {
         if ((f & LodTile.CENTER) != 0)
             return false;
         if ((f & LodTile.KNOWN) != 0) {
-            int existing = t.provStride[ci] == 0 ? 127 : t.provStride[ci];
+            int ps = t.provStrideAt(ci);
+            int existing = ps == 0 ? 127 : ps;
             if (stride >= existing)
                 return false;
         }
         t.setCell(ci, pyrH[pl][k], pyrC[pl][k], pyrA[pl][k], pyrT[pl][k], pyrS[pl][k], LodTile.KNOWN);
         t.setGround(ci, pyrG[pl][k], pyrGC[pl][k]);
-        t.detached[ci] = detached;
-        t.provStride[ci] = (byte) Math.min(126, stride);
+        t.setDetached(ci,detached);
+        t.setProvStride(ci, (byte) Math.min(126, stride));
         return true;
     }
 
@@ -404,9 +534,63 @@ public final class LodStore {
         return -1;
     }
 
+    // Zoom's active foreground can be invalidated repeatedly by the
+    // *opposite* edge of an adjoining tile. Remember only the small
+    // immutable edge snapshot already taken for the submitted mesh.
+    // A whole-data change, forced revision, alternate owner or a single
+    // differing height can never be waived. The same-level, ancestor
+    // and finer fallback lookups all go through heightAt as in gatherEdges.
+    private record Rim(LodTile owner,int source,int revision,float[][] edges){
+        boolean matches(LodStore store){
+            int level=owner.level,x=owner.tx*16,z=owner.tz*16;
+            for(int i=0;i<16;i++){
+                if(edges[0][i]!=store.heightAt(level,x-1,z+i)
+                        ||edges[1][i]!=store.heightAt(level,x+16,z+i)
+                        ||edges[2][i]!=store.heightAt(level,x+i,z-1)
+                        ||edges[3][i]!=store.heightAt(level,x+i,z+16))return false;
+            }
+            return true;
+        }
+    }
+
+    private LodLongMap<Rim> rims;
+    private long rimBudget;
+    long rimChecks,sameRims,rimNanos;
+
+    void beginRims(long nanos){rimBudget=nanos;}
+    void forgetRims(){
+        rimBudget=0;
+        if(rims!=null)rims.clear();
+    }
+
+    void rememberRim(LodTile t,LodMesher.Input in){
+        // L4+ coarse relief reads extra cells. Physical water at L0
+        // reads neighbor beds as well as surface heights. Never infer
+        // that these additional dependencies have stayed unchanged.
+        if(!in.captureSides||!in.complete||in.flatTerrain||in.key!=t.key
+                ||in.sourceVersion!=t.dataVersion||in.version!=t.meshInputVersion
+                ||!(t.level==3&&in.waveEdges||t.level==0&&t.waterCells==0))return;
+        if(rims==null)rims=new LodLongMap<>();
+        if(rims.size()<1536||rims.containsKey(t.key))
+            rims.put(t.key,new Rim(t,in.sourceVersion,in.version,in.edges));
+    }
+
+    private boolean unchangedRim(LodTile t){
+        if(rimBudget<=0||rims==null||t.level!=0&&t.level!=3)return false;
+        Rim rim=rims.get(t.key);
+        if(rim==null||rim.owner!=t||rim.revision!=t.meshInputVersion
+                ||rim.source!=t.dataVersion)return false;
+        long start=System.nanoTime();
+        boolean same=rim.matches(this);
+        long elapsed=System.nanoTime()-start;
+        rimBudget-=elapsed;rimNanos+=elapsed;++rimChecks;
+        if(same)++sameRims;
+        return same;
+    }
+
     private void bump(int level, int tx, int tz) {
         LodTile n = tiles.get(tileKey(level, tx, tz));
-        if (n != null)
+        if (n != null&&!unchangedRim(n))
             n.meshInputVersion++;
     }
 
@@ -462,7 +646,11 @@ public final class LodStore {
                         : LodTile.TRUNK | (x0 | x1 << 1 | z0 << 2 | z1 << 3) << LodTile.TRUNK_BOX_SHIFT);
             }
         }
-        for (int l = 1; l <= 4; l++) {
+        reducePyramid(1);
+    }
+
+    private void reducePyramid(int first){
+        for(int l=first;l<=4;l++){
             int n = 16 >> l, pn = n << 1;
             short[] ph = pyrH[l - 1], h = pyrH[l];
             int[] pc = pyrC[l - 1], c = pyrC[l], pa = pyrA[l - 1], a = pyrA[l];
@@ -616,10 +804,13 @@ public final class LodStore {
      */
     public void mergeLoaded(Region r, List<LodRegionIO.TileData> loaded, long now) {
         for (LodRegionIO.TileData d : loaded) {
+            int span=tileSizeBlocks(d.level);
+            if(clipWorld&&LodWorldBounds.area(d.tx*(long)span,d.tz*(long)span,span)==0)continue;
             LodTile t = tiles.get(tileKey(d.level, d.tx, d.tz));
             boolean fresh = t == null;
             if (fresh) {
                 t = new LodTile(d.level, d.tx, d.tz);
+                initializeWorldEdge(t);
                 tiles.put(t.key, t);
                 r.tiles.add(t);
                 t.lastUsedMs = now;
@@ -630,13 +821,16 @@ public final class LodStore {
                 byte df = d.flags[i];
                 if ((df & LodTile.KNOWN) == 0)
                     continue;
+                if(t.worldEdge&&(LodWorldBounds.isOuterCell(t.level,t.tx,t.tz,i)
+                        ||t.level>4&&LodWorldBounds.clippedRepresentative(t.level,t.tx,t.tz,i)&& (df&LodTile.CLIPPED_CENTER)==0))
+                    continue;
                 byte mf = t.flags[i];
                 boolean take = (mf & LodTile.KNOWN) == 0 || ((df & LodTile.CENTER) != 0 && (mf & LodTile.CENTER) == 0);
                 if (take) {
                     t.setCell(i, d.height[i], d.color[i], d.aux[i], d.topState[i], d.sideState[i], df);
                     t.setGround(i, d.ground[i], d.groundColor[i]);
-                    t.detached[i] = d.detached[i];
-                    t.provStride[i] = 0;
+                    t.setDetached(i,d.detached == null ? 0L : d.detached[i]);
+                    t.setProvStride(i, (byte) 0);
                     changed = true;
                 }
             }

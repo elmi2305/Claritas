@@ -1,9 +1,12 @@
 package makamys.neodymium.lod;
 
 import java.nio.FloatBuffer;
+import makamys.neodymium.renderer.WorldCurvature;
 
 /** Projection demand shared by selection and generation; no GL queries in the tick. */
 final class LodView {
+    static final int TERRAIN_TOP = 320;
+    private static final double HALF_TERRAIN_HEIGHT = TERRAIN_TOP * .5;
     private double rx=1,ry,rz,ux,uy=1,uz,fx,fy,fz=1,px=1,py=1;
     private double scale=1,magnification=1;
     private double focalX=378.1168335,focalY=378.1168335,unzoomedFocal;
@@ -11,7 +14,7 @@ final class LodView {
     private final double[] coneHorizontal=new double[4],coneVertical=new double[4];
     private double forwardHorizontal,forwardVertical;
     static final String ERROR_BOUND_VERSION="expanded-view-cone-v1";
-    private double coneDepthCos,coneDerivative;
+    private double coneDepthCos,coneDerivative,reliefDerivative;
     private boolean coneBoundValid;
     static final double REFERENCE_FOCAL=378.1168335;
     static final String DEMAND_VERSION="lens-scaled-orientation-v3";
@@ -20,6 +23,8 @@ final class LodView {
     private double selectedFx,selectedFy,selectedFz,selectedScale=1;
     private double selectedRx,selectedRy,selectedRz;
     private boolean valid;
+    private final WorldCurvature.Bounds bentBounds = new WorldCurvature.Bounds();
+    private final WorldCurvature.Position bentCenter = new WorldCurvature.Position();
     private long revision;
 
     LodView(){}
@@ -30,6 +35,7 @@ final class LodView {
         System.arraycopy(source.coneHorizontal,0,coneHorizontal,0,4);System.arraycopy(source.coneVertical,0,coneVertical,0,4);
         forwardHorizontal=source.forwardHorizontal;forwardVertical=source.forwardVertical;
         coneDepthCos=source.coneDepthCos;coneDerivative=source.coneDerivative;coneBoundValid=source.coneBoundValid;
+        reliefDerivative=source.reliefDerivative;
         selectedFx=source.selectedFx;selectedFy=source.selectedFy;selectedFz=source.selectedFz;
         selectedRx=source.selectedRx;selectedRy=source.selectedRy;selectedRz=source.selectedRz;
         selectedScale=source.selectedScale;valid=source.valid;revision=source.revision;
@@ -61,11 +67,11 @@ final class LodView {
         this.magnification=magnification;
         unzoomedFocal=Math.max(focalX,focalY)/magnification;
         coneX=px/1.25;coneY=py/1.25;
-        forwardHorizontal=Math.abs(fx)+Math.abs(fz);forwardVertical=160*Math.abs(fy);
+        forwardHorizontal=Math.abs(fx)+Math.abs(fz);forwardVertical=HALF_TERRAIN_HEIGHT*Math.abs(fy);
         for(int plane=0;plane<4;++plane){
             boolean right=plane<2;double signedCone=((plane&1)==0?1:-1)*(right?coneX:coneY);
             coneHorizontal[plane]=Math.abs(signedCone*(right?rx:ux)-fx)+Math.abs(signedCone*(right?rz:uz)-fz);
-            coneVertical[plane]=160*Math.abs(signedCone*(right?ry:uy)-fy);
+            coneVertical[plane]=HALF_TERRAIN_HEIGHT*Math.abs(signedCone*(right?ry:uy)-fy);
         }
         updateConeBound();
         scale=nextScale;valid=true;
@@ -81,13 +87,33 @@ final class LodView {
         double ax=focalX*(Math.abs(rx)+tx*Math.abs(fx)),ay=focalY*(Math.abs(ux)+ty*Math.abs(fx));
         double bx=focalX*(Math.abs(rz)+tx*Math.abs(fz)),by=focalY*(Math.abs(uz)+ty*Math.abs(fz));
         coneDerivative=Math.sqrt(Math.max(ax*ax+ay*ay,bx*bx+by*by))*1.001;
+        reliefDerivative=Math.hypot(focalX*(Math.abs(ry)+tx*Math.abs(fy)),focalY*(Math.abs(uy)+ty*Math.abs(fy)))*1.001;
     }
 
+    /** Maximum screen displacement between two heights at the same X/Z, if either is in the
+     * view cone and both are in the terrain envelope. Applies to distant grazing rays too. */
+    double reliefDisplacementBound(double nearestDistance) {
+        if (!coneBoundValid || !Double.isFinite(nearestDistance)) return Double.POSITIVE_INFINITY;
+        // Use the visible endpoint's projection for the numerator. The other endpoint
+        // can move towards the eye by at most the forward component of the height delta.
+        double depth = nearestDistance * coneDepthCos - TERRAIN_TOP * Math.abs(fy);
+        return depth > 1 ? TERRAIN_TOP * reliefDerivative / depth : Double.POSITIVE_INFINITY;
+    }
+
+    boolean valid(){return valid;}
     long revision(){return revision;}
     double scale(){return scale;}
     double magnification(){return magnification;}
 
     record Facing(double x, double y, double z) {}
+
+    LodHorizonFocus.Aim aim(double x,double y,double z,double zoom){
+        if(!coneBoundValid || !hasZoomFacing() || Math.abs(fy)>.8 || !Double.isFinite(unzoomedFocal)
+                || unzoomedFocal<=0 || magnification<=0)return null;
+        // Actual forward/right basis, not the coarsely quantized selection revision.
+        return new LodHorizonFocus.Aim(x,y,z,fx,fy,fz,rx,ry,rz,
+                px*zoom/magnification,py*zoom/magnification,unzoomedFocal*zoom,zoom);
+    }
 
     boolean hasZoomFacing() {
         return valid && px > 0 && py > 0 && Double.isFinite(px) && Double.isFinite(py)
@@ -124,7 +150,8 @@ final class LodView {
     double focusDistance(double dx,double dz,double size,double cameraY,double height) {
         if(!valid)return 0; // Initial projection uncertainty must not starve nearby work.
         if(!visible(dx,dz,size,cameraY))return Double.POSITIVE_INFINITY;
-        double x=dx+size*.5,y=height-cameraY,z=dz+size*.5,depth=fx*x+fy*y+fz*z;
+        center(dx,dz,size,cameraY,height);
+        double x=bentCenter.x,y=bentCenter.y,z=bentCenter.z,depth=fx*x+fy*y+fz*z;
         // A visible tile can cross the camera plane with its centre behind the
         // eye. Its visible wedge still needs data; centre depth is not visibility.
         if(depth<=1e-6)return 0;
@@ -133,13 +160,42 @@ final class LodView {
         return Math.max(0,Math.sqrt(u*u+v*v)-radius);
     }
 
+    // Diagnostic ray intersection with the sea-level plane. Sky samples stay empty.
+    boolean groundSample(double u,double v,double cameraY,double[] point){
+        double dy=fy+ry*u/px+uy*v/py;
+        if(!valid||dy>=-1e-8||cameraY<=64)return false;
+        double distance=(64-cameraY)/dy;
+        point[0]=(fx+rx*u/px+ux*v/py)*distance;
+        point[1]=(fz+rz*u/px+uz*v/py)*distance;
+        return true;
+    }
+
+    int horizontalBand(double dx, double dz, double size, double cameraY, double height, int bands) {
+        center(dx,dz,size,cameraY,height);
+        double x=bentCenter.x,y=bentCenter.y,z=bentCenter.z;
+        double depth = fx * x + fy * y + fz * z;
+        if (!valid || !(depth > 0)) return bands / 2;
+        double viewportX = .5 + .5 * px * (rx * x + ry * y + rz * z) / depth;
+        return Math.max(0, Math.min(bands - 1, (int)(viewportX * bands)));
+    }
+
     /** Projected X/Z cell-edge estimate over the tile's world-height envelope.
      * Euclidean distance alone under-refines the edges of an overhead view. */
     double horizontalPixelsPerBlock(double dx,double dz,double size,double cameraY,double distance) {
         if(!valid)return REFERENCE_FOCAL/Math.max(1,distance);
+        float eyeRadius = WorldCurvature.radiusAtEye(cameraY);
+        if (eyeRadius > 0) {
+            float groundRadius = WorldCurvature.surfaceRadius(eyeRadius,cameraY);
+            bentBounds.set(dx,-cameraY,dz,dx+size,TERRAIN_TOP-cameraY,dz+size,eyeRadius,groundRadius);
+            double nearest=Math.hypot(Math.hypot(Math.max(0,Math.max(bentBounds.minX,-bentBounds.maxX)),
+                    Math.max(0,Math.max(bentBounds.minY,-bentBounds.maxY))),
+                    Math.max(0,Math.max(bentBounds.minZ,-bentBounds.maxZ)));
+            double projectionBound=coneBoundValid?coneDerivative/coneDepthCos:Math.max(focalX,focalY)*4;
+            return projectionBound*Math.max(1,(eyeRadius+TERRAIN_TOP-cameraY)/groundRadius)/Math.max(1,nearest);
+        }
         double maximum=0,minimumDepth=Math.max(1,distance*.1);
         for(int corner=0;corner<8;++corner) {
-            double x=dx+((corner&1)==0?0:size),y=((corner&2)==0?0:320)-cameraY,z=dz+((corner&4)==0?0:size);
+            double x=dx+((corner&1)==0?0:size),y=((corner&2)==0?0:TERRAIN_TOP)-cameraY,z=dz+((corner&4)==0?0:size);
             double inverseDepth=1/Math.max(minimumDepth,fx*x+fy*y+fz*z);
             double vx=rx*x+ry*y+rz*z,vy=ux*x+uy*y+uz*z;
             double ax=focalX*(rx-vx*fx*inverseDepth)*inverseDepth,ay=focalY*(ux-vy*fx*inverseDepth)*inverseDepth;
@@ -149,7 +205,7 @@ final class LodView {
         double result=Math.sqrt(maximum);
         if(!coneBoundValid)return result;
         double x=Math.max(0,Math.max(dx,-dx-size)),z=Math.max(0,Math.max(dz,-dz-size));
-        double y=Math.max(0,Math.max(-cameraY,cameraY-320)),nearest=Math.sqrt(x*x+y*y+z*z);
+        double y=Math.max(0,Math.max(-cameraY,cameraY-TERRAIN_TOP)),nearest=Math.sqrt(x*x+y*y+z*z);
         // Within the expanded view cone, depth >= Euclidean distance * its
         // corner cosine. Projected derivatives are bounded by the cone edges.
         // Corners outside it must not inflate detail for the visible fragment.
@@ -162,7 +218,7 @@ final class LodView {
         if(!valid)return Double.POSITIVE_INFINITY;
         double low=Double.POSITIVE_INFINITY,high=Double.NEGATIVE_INFINITY;
         for(int corner=0;corner<8;++corner){
-            double x=dx+((corner&1)==0?0:size),y=((corner&2)==0?0:320)-cameraY,z=dz+((corner&4)==0?0:size);
+            double x=dx+((corner&1)==0?0:size),y=((corner&2)==0?0:TERRAIN_TOP)-cameraY,z=dz+((corner&4)==0?0:size);
             double depth=fx*x+fy*y+fz*z;
             if(depth<=0||!Double.isFinite(depth))return Double.POSITIVE_INFINITY;
             double pixel=focalY*(ux*x+uy*y+uz*z)/depth;
@@ -172,13 +228,46 @@ final class LodView {
         return high-low;
     }
 
+    /** Approximate viewport area of published parent geometry, for work order only. */
+    double refinementArea(double dx,double dz,double size,double cameraY,double lowY,double highY) {
+        if(!valid)return 0;
+        float radius=WorldCurvature.radiusAtEye(cameraY);
+        if(radius>0) bentBounds.set(dx,lowY-cameraY,dz,dx+size,highY-cameraY,dz+size,
+                radius,WorldCurvature.surfaceRadius(radius,cameraY));
+        double left=1,right=-1,bottom=1,top=-1;
+        for(int corner=0;corner<8;++corner){
+            double x=dx+((corner&1)==0?0:size),y=((corner&2)==0?lowY:highY)-cameraY,z=dz+((corner&4)==0?0:size);
+            if(radius>0){
+                x=(corner&1)==0?bentBounds.minX:bentBounds.maxX;
+                y=(corner&2)==0?bentBounds.minY:bentBounds.maxY;
+                z=(corner&4)==0?bentBounds.minZ:bentBounds.maxZ;
+            }
+            double depth=fx*x+fy*y+fz*z;
+            if(!(depth>0))return 0;
+            double u=px*(rx*x+ry*y+rz*z)/depth,v=py*(ux*x+uy*y+uz*z)/depth;
+            left=Math.min(left,u);right=Math.max(right,u);
+            bottom=Math.min(bottom,v);top=Math.max(top,v);
+        }
+        return Math.max(0,Math.min(1,right)-Math.max(-1,left))*Math.max(0,Math.min(1,top)-Math.max(-1,bottom));
+    }
+
     /** The actual [0,320] terrain box plus the existing 25% turn/prefetch margin.
      * A huge sphere extends far above the world and falsely focuses whole distant
      * regions, especially at intermediate heights. Plane supports are precomputed. */
     boolean visible(double dx,double dz,double size,double cameraY) {
         if(!valid)return true;
-        double x=dx+size*.5,y=160-cameraY,z=dz+size*.5;
-        double half=size*.5,depth=fx*x+fy*y+fz*z,margin=1e-9*(Math.abs(depth)+half+160);
+        float eyeRadius=WorldCurvature.radiusAtEye(cameraY);
+        if(eyeRadius>0){
+            bentBounds.set(dx,-1-cameraY,dz,dx+size,TERRAIN_TOP+1-cameraY,dz+size,
+                    eyeRadius,WorldCurvature.surfaceRadius(eyeRadius,cameraY));
+            return curvedPlanePasses(fx,fy,fz)
+                    && curvedPlanePasses(fx-coneX*rx,fy-coneX*ry,fz-coneX*rz)
+                    && curvedPlanePasses(fx+coneX*rx,fy+coneX*ry,fz+coneX*rz)
+                    && curvedPlanePasses(fx-coneY*ux,fy-coneY*uy,fz-coneY*uz)
+                    && curvedPlanePasses(fx+coneY*ux,fy+coneY*uy,fz+coneY*uz);
+        }
+        double x=dx+size*.5,y=HALF_TERRAIN_HEIGHT-cameraY,z=dz+size*.5;
+        double half=size*.5,depth=fx*x+fy*y+fz*z,margin=1e-9*(Math.abs(depth)+half+HALF_TERRAIN_HEIGHT);
         if(depth+forwardHorizontal*half+forwardVertical < -margin)return false;
         double right=(rx*x+ry*y+rz*z)*coneX;
         if(right-depth>coneHorizontal[0]*half+coneVertical[0]+margin
@@ -186,5 +275,17 @@ final class LodView {
         double up=(ux*x+uy*y+uz*z)*coneY;
         return up-depth<=coneHorizontal[2]*half+coneVertical[2]+margin
                 &&-up-depth<=coneHorizontal[3]*half+coneVertical[3]+margin;
+    }
+
+    private void center(double dx,double dz,double size,double cameraY,double height){
+        float radius=WorldCurvature.radiusAtEye(cameraY);
+        WorldCurvature.curveRelative(bentCenter,dx+size*.5,height-cameraY,dz+size*.5,radius,
+                WorldCurvature.surfaceRadius(radius,cameraY));
+    }
+
+    private boolean curvedPlanePasses(double x,double y,double z){
+        return x*(x>=0?bentBounds.maxX:bentBounds.minX)
+                +y*(y>=0?bentBounds.maxY:bentBounds.minY)
+                +z*(z>=0?bentBounds.maxZ:bentBounds.minZ) >= 0;
     }
 }

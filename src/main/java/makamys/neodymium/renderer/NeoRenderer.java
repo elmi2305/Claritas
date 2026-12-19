@@ -87,7 +87,7 @@ public class NeoRenderer {
     private int[] shaderProgramsNoFog = new int[4];
     private final Map<Integer, ShaderUniforms> uniformCache = new HashMap<>();
     private static final class ShaderUniforms {
-        final int modelView,proj,viewport,fogColor,fogStartEnd,fogMode,fogDensity,radialFog,lightTex,useLightmap,atlas,renderOffset,positionScale,horizontalFogBlend,terrainYOffset;
+        final int modelView,proj,viewport,fogColor,fogStartEnd,fogMode,fogDensity,radialFog,lightTex,useLightmap,atlas,renderOffset,positionScale,horizontalFogBlend,terrainYOffset,curvatureRadius;
         ShaderUniforms(int p) {
             modelView=glGetUniformLocation(p,"modelView");proj=glGetUniformLocation(p,"proj");viewport=glGetUniformLocation(p,"viewport");
             fogColor=glGetUniformLocation(p,"fogColor");fogStartEnd=glGetUniformLocation(p,"fogStartEnd");fogMode=glGetUniformLocation(p,"fogMode");
@@ -96,6 +96,7 @@ public class NeoRenderer {
             positionScale=glGetUniformLocation(p,"positionScale");
             horizontalFogBlend=glGetUniformLocation(p,"horizontalFogBlend");
             terrainYOffset=glGetUniformLocation(p,"terrainYOffset");
+            curvatureRadius=glGetUniformLocation(p,"curvatureRadius");
         }
     }
     private ShaderUniforms cachedUniforms(int p) {
@@ -199,7 +200,8 @@ public class NeoRenderer {
             if(opaquePass && !isShadowPass ) {
                 makamys.neodymium.lod.LodManager.prepareNativeMask();
                 makamys.neodymium.lod.LodManager.onFrameStart();
-                makamys.neodymium.lod.LodManager.render(modelView,projBuf,eyePosX,eyePosY,eyePosZ,(float)terrainYOffset());
+                makamys.neodymium.lod.LodManager.render(modelView,projBuf,eyePosX,eyePosY,eyePosZ,
+                        eyePosXT,eyePosYT,eyePosZT,(float)terrainYOffset());
             }
             rendered = render(renderPass, alpha);
         }
@@ -374,6 +376,8 @@ public class NeoRenderer {
         if (managers == null) return 0;
         int shader = getShaderProgram(pass);
         if (shader == 0) return 0;
+        makamys.neodymium.benchmark.RendererGpuProfiler.Span profile = makamys.neodymium.benchmark.RendererGpuProfiler.begin(
+                switch (pass) { case 0 -> "native-pass-0"; case 1 -> "native-pass-1"; case 2 -> "native-pass-2"; default -> "native-pass-3"; });
         boolean fixed = Config.fixedFunction;
         glUseProgram(fixed ? 0 : shader);
         if (!fixed) updateUniforms(alpha, pass);
@@ -406,6 +410,7 @@ public class NeoRenderer {
         }
         glBindVertexArray(0); glUseProgram(0);
         Minecraft.getMinecraft().entityRenderer.disableLightmap(alpha);
+        makamys.neodymium.benchmark.RendererGpuProfiler.end(profile);
         return rendered;
     }
 
@@ -424,6 +429,17 @@ public class NeoRenderer {
         out.put("deferredGpuUploads",deferredNativeMeshes.size());
         out.put("gpuVertexCapacityBytes",mems.stream().mapToLong(GPUMemoryManager::allocatedVertexBytes).sum());
         out.put("gpuVertexUsedBytes",mems.stream().mapToLong(GPUMemoryManager::liveVertexBytes).sum());
+        if(GPUMemoryManager.BENCHMARK_POOL_USAGE){
+            List<Map<String,Object>> pools=new java.util.ArrayList<>();
+            for(GPUMemoryManager m:mems){
+                Map<String,Object> pool=new LinkedHashMap<>();
+                pool.put("manager",m.managerIndex);pool.put("pass",m.pass);pool.put("shortPositions",m.shortPositions);
+                pool.put("liveBytes",m.liveVertexBytes());pool.put("reservedBytes",m.allocatedVertexBytes());
+                pool.put("peakUploadEndBytesIncludingHoles",m.peakUploadedEnd);
+                pool.put("peakCapacityAtUploadBytes",m.peakCapacityAtUpload);pools.add(pool);
+            }
+            out.put("nativeVertexPools",pools);
+        }
         out.put("shortPositionBuffers",mems.stream().filter(m->m.shortPositions).count());
         out.put("shortPositionVertexBytes",mems.stream().filter(m->m.shortPositions).mapToLong(GPUMemoryManager::liveVertexBytes).sum());
         out.put("floatPositionVertexBytes",mems.stream().filter(m->!m.shortPositions).mapToLong(GPUMemoryManager::liveVertexBytes).sum());
@@ -488,6 +504,9 @@ public class NeoRenderer {
         double heightBlend=makamys.neodymium.lod.LodManager.isActive()?Math.max(0,Math.min(1,(eyePosY-512)/512)):0;
         glUniform1f(u==null?glGetUniformLocation(program,"horizontalFogBlend"):u.horizontalFogBlend,(float)(heightBlend*heightBlend*(3-2*heightBlend)));
         glUniform1f(u==null?glGetUniformLocation(program,"terrainYOffset"):u.terrainYOffset,(float)terrainYOffset());
+        float eyeRadius = WorldCurvature.radiusAtEye(eyePosY);
+        glUniform2f(u==null?glGetUniformLocation(program,"curvatureRadius"):u.curvatureRadius,
+                eyeRadius, WorldCurvature.surfaceRadius(eyeRadius, eyePosY));
         glUniform1i(u==null?glGetUniformLocation(program,"lightTex"):u.lightTex,1);
         glUniform1i(u==null?glGetUniformLocation(program,"useLightmap"):u.useLightmap,com.prupe.mcpatcher.mal.block.RenderPassAPI.instance.useLightmapThisPass()?1:0);
         glUniform1i(u==null?glGetUniformLocation(program,"atlas"):u.atlas,0);

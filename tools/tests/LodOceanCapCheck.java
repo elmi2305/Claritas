@@ -116,8 +116,8 @@ public class LodOceanCapCheck {
         checkMeshAirGap(deckStore, 0);
         checkMeshAirGap(deckStore, 2);
         LodStore singleBlock = buildStore(sampleDeck(Block.stone, 8, 1));
-        if (singleBlock.tiles.get(LodMath.tileKey(1, 0, 0)).detached[0] == 0
-                || singleBlock.tiles.get(LodMath.tileKey(2, 0, 0)).detached[0] != 0)
+        if (singleBlock.tiles.get(LodMath.tileKey(1, 0, 0)).detachedAt(0) == 0
+                || singleBlock.tiles.get(LodMath.tileKey(2, 0, 0)).detachedAt(0) != 0)
             throw new AssertionError("A lone block should survive the first reduction without filling a distant cell");
         System.out.println("PASS: "+cases+" sealed fluid cavities, two bridge and lake surfaces, short saved air gaps through exact/coarse meshes, and bounded coarse roofs");
     }

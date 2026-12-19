@@ -55,18 +55,32 @@ public final class LodGenerator {
     private static final int RAW_VALIDATION_SLOT = 0;
     public static final int densityThreads=Math.max(1,Math.min(4,Integer.getInteger("neodymium.lod.densityThreads",Runtime.getRuntime().availableProcessors()/3)));
     private static final int MAX_SPARSE_OUTSTANDING=256;
-    static int sparseLimit(LodManager manager){return manager.highAltitude()?1024:MAX_SPARSE_OUTSTANDING;}
+    static int sparseLimit(LodManager manager){return manager.highAltitude()?1024:manager.hasActiveAim()?512:MAX_SPARSE_OUTSTANDING;}
+    private static int rawLimit(LodManager manager){
+        int workers=workerCount();
+        return LodGpuNoise.available()&&manager.hasActiveAim()?Math.max(256,workers*48):Math.max(32,workers*6);
+    }
     static int gpuOutstanding(){return gpuOutstanding.get();}
     private static final java.util.concurrent.ThreadPoolExecutor sparseWorkers=(java.util.concurrent.ThreadPoolExecutor)Executors.newFixedThreadPool(densityThreads,r->{Thread th=new Thread(r,"LOD density sampler");th.setDaemon(true);return th;});
     public static int workerCount(){return sparseWorkers.getCorePoolSize();}
+    static int activeWorkers(){return sparseWorkers.getActiveCount();}
     public static void applyWorkerCount(){
+        int cores=Runtime.getRuntime().availableProcessors();
         int normal=Config.lodThreads>0?Config.lodThreads:densityThreads;
-        int count=LodLoading.turbo()?Math.max(normal,Math.min(8,Runtime.getRuntime().availableProcessors()/2)):normal;
+        boolean boosted=LodLoading.turbo()||(Config.lodThreads<=0&&Config.lodLoadingSpeed==LodLoading.ZOOM_PRIORITY);
+        int count=LodLoading.turbo()?Math.max(normal,Math.min(8,cores/2))
+                :boosted?Math.max(normal,Math.min(6,cores/2)):normal;
         if(count>sparseWorkers.getMaximumPoolSize()){sparseWorkers.setMaximumPoolSize(count);sparseWorkers.setCorePoolSize(count);}
         else {sparseWorkers.setCorePoolSize(count);sparseWorkers.setMaximumPoolSize(count);}
     }
     public static final AtomicLong directSparseSamples=new AtomicLong();
     static final AtomicLong directFineSparseSamples = new AtomicLong();
+    public static final AtomicLong tileBatchSamples = new AtomicLong();
+    public static final AtomicLong gpuRawSamples = new AtomicLong();
+    public static final AtomicLong gpuRawFallbacks = new AtomicLong();
+    private static final AtomicInteger gpuRawChecks = new AtomicInteger();
+    private static final AtomicInteger gpuRawApproved = new AtomicInteger();
+    private static volatile boolean gpuRawDisabled;
     private static volatile SparseSession sparseSession;
     private static volatile LodSparseValidation sparseValidation=new LodSparseValidation(0);
     public static int[] isolatedLevels(){return sparseValidation.snapshot();}
@@ -99,27 +113,283 @@ public final class LodGenerator {
 
     static void enqueue(long chunkKey, int requestEpoch) {
         if (requestEpoch != epoch) return;
-        SparseSession session=sparseSession;
-        boolean fast = LodLoading.turbo() || Config.lodLoadingSpeed == 2;
-        if(session!=null && session.epoch==requestEpoch && (checkedSparsePending==0 || fast) && !sparseWorkerFailed && Config.lodSurfaceGenerator) {
-            int cx=LodMath.chunkKeyX(chunkKey),cz=LodMath.chunkKeyZ(chunkKey);
-            int level=session.manager.generationLevel(cx,cz);
-            boolean direct = level >= 5 || fast && session.manager.sparseAtLevel(level);
-            int sparseLevel=Math.min(4,level);
-            // The I/O lookup has already missed. Keep the live and pending-save
-            // path on the server if this region has been touched in this session.
-            if(direct && Math.max(Math.abs((long)cx-session.playerX),Math.abs((long)cz-session.playerZ))>64
-                    && !session.visitedRegions.mightHaveLoaded(cx, cz)
-                    && sparseValidation.allows(requestEpoch,sparseLevel,Config.lodValidateSurfaceSamples)) {
-                if (checkedSparsePending == 0 && dispatchSparse(session, chunkKey, sparseLevel, null, session.visitedRegions)) {
-                    recordDirectSparse(level);
+        if (!trySparseAfterMiss(chunkKey, requestEpoch, true)) enqueueForServer(chunkKey, requestEpoch);
+    }
+
+    /** The index proved absence without I/O. Claim only an immediate worker slot. */
+    static boolean tryIndexedSeed(long key, int requestEpoch) {
+        return trySparseAfterMiss(key, requestEpoch, false);
+    }
+
+    /** Dispatch an entire unvisited coarse tile (L3+) as one batched GPU job.
+     *  Returns 0 = ineligible (caller may fall back), 1 = temporarily backpressured (retry later), 2 = dispatched. */
+    static int tryTileBatch(LodManager manager, LodTile tile, int requestEpoch, LodVisitedRegions unvisited) {
+        SparseSession session = sparseSession;
+        if (session == null || session.epoch != requestEpoch || requestEpoch != epoch
+                || sparseWorkerFailed || !Config.lodSurfaceGenerator || !LodGpuNoise.available()
+                || tile.level < 3 || tile.worldEdge) return 0;
+        int sparseLevel = Math.min(4, tile.level);
+        if (!sparseValidation.allows(requestEpoch, sparseLevel, Config.lodValidateSurfaceSamples)
+                || gpuApproved.get(sparseLevel) == 0) return 0;
+        int spanChunks = 1 << tile.level;
+        int minCx = tile.tx << tile.level, maxCx = minCx + spanChunks - 1;
+        int minCz = tile.tz << tile.level, maxCz = minCz + spanChunks - 1;
+        int dx = session.playerX < minCx ? minCx - session.playerX : session.playerX > maxCx ? session.playerX - maxCx : 0;
+        int dz = session.playerZ < minCz ? minCz - session.playerZ : session.playerZ > maxCz ? session.playerZ - maxCz : 0;
+        if (Math.max(dx, dz) <= 64) return 0;
+        if (!admitWorker(manager)) return 1;
+        byte[] missing = new byte[LodMath.CELL_COUNT];
+        int count = 0;
+        for (int ci = 0; ci < LodMath.CELL_COUNT; ++ci) {
+            if ((tile.flags[ci] & LodTile.CENTER) == 0) missing[count++] = (byte) ci;
+        }
+        if (count == 0) { releaseWorker(); return 1; }
+        long tKey = tile.key;
+        int level = tile.level, tx = tile.tx, tz = tile.tz;
+        long seed = session.seed;
+        WorldType type = session.type;
+        int missingCount = count;
+        Runnable task = () -> {
+            long begin = System.nanoTime();
+            boolean asynchronous = false, gpuAdmitted = false;
+            try {
+                if (requestEpoch != epoch) return;
+                if (unvisited != null && !manager.tileUnvisited(level, tx, tz)) {
+                    manager.cancelTileBatch(tKey, requestEpoch);
                     return;
                 }
-                // A full worker pool does not invalidate the saved and residency checks.
-                if (fast && queueCheckedSparse(new CheckedSparseRequest(session, chunkKey, level, session.visitedRegions))) return;
+                SeedContext context = seedContext(requestEpoch, seed, type);
+                LodNoiseModel model = ((LodHooks.Generator) context.generator).lodNoiseModel(seed);
+                gpuAdmitted = LodGpuNoise.available() && admitGpu(manager);
+                if (!gpuAdmitted) {
+                    manager.cancelTileBatch(tKey, requestEpoch);
+                    return;
+                }
+                LodTileBatch batch = new LodTileBatch(context.biomes, model, level, tx, tz, missing, missingCount);
+                LodGpuNoise.submit(requestEpoch, batch, (readback, offset, error) -> {
+                    Runnable finish = () -> {
+                        try {
+                            if (requestEpoch != epoch) return;
+                            if (error != null || LodGpuNoise.failed()) {
+                                manager.cancelTileBatch(tKey, requestEpoch);
+                                return;
+                            }
+                            LodTileBatch.Result result = batch.finish(readback.values, offset);
+                            if (result == null) {
+                                manager.cancelTileBatch(tKey, requestEpoch);
+                                return;
+                            }
+                            tileBatchSamples.addAndGet(missingCount);
+                            sparseSamples.addAndGet(missingCount);
+                            generated.addAndGet(missingCount);
+                            generationNanos.addAndGet(System.nanoTime() - begin);
+                            manager.offerTileBatch(result, tKey, requestEpoch, unvisited);
+                        } catch (Throwable failure) {
+                            failure.printStackTrace();
+                            manager.cancelTileBatch(tKey, requestEpoch);
+                        } finally {
+                            finishGpuAdmission(readback);
+                        }
+                    };
+                    try {
+                        sparseWorkers.execute(finish);
+                    } catch (RejectedExecutionException failure) {
+                        finishGpuAdmission(readback);
+                        manager.cancelTileBatch(tKey, requestEpoch);
+                    }
+                });
+                asynchronous = true;
+            } catch (Throwable failure) {
+                failure.printStackTrace();
+                manager.cancelTileBatch(tKey, requestEpoch);
+            } finally {
+                if (!asynchronous) {
+                    if (gpuAdmitted) gpuOutstanding.decrementAndGet();
+                    releaseWorker();
+                }
             }
+        };
+        try {
+            sparseWorkers.execute(task);
+            return 2;
+        } catch (RejectedExecutionException rejected) {
+            releaseWorker();
+            return 1;
         }
-        enqueueForServer(chunkKey, requestEpoch);
+    }
+
+    private static boolean trySparseAfterMiss(long key, int requestEpoch, boolean allowWorkerQueue) {
+        SparseSession session = sparseSession;
+        // During a stationary zoom boost, feed validated disk misses to
+        // the same bounded queue as Fast loading, without raising frame budgets.
+        boolean fast = LodLoading.turbo() || Config.lodLoadingSpeed == 2
+                || session!=null && (session.manager.directZoomSamples()
+                    || session.manager.aimedSource(LodMath.chunkKeyX(key),LodMath.chunkKeyZ(key)));
+        boolean canQueue = fast && allowWorkerQueue;
+        if (session == null || session.epoch != requestEpoch || requestEpoch != epoch
+                || sparseWorkerFailed || !Config.lodSurfaceGenerator) return false;
+        int cx = LodMath.chunkKeyX(key), cz = LodMath.chunkKeyZ(key);
+        int level = session.manager.generationLevel(cx, cz);
+        if (level < 0) return false;
+        if (Math.max(Math.abs((long)cx - session.playerX), Math.abs((long)cz - session.playerZ)) <= 64
+                || session.visitedRegions.mightHaveLoaded(cx, cz)) return false;
+
+        // Direct unvisited L0/L1/L2 generation (GPU noise + fast surface extraction):
+        // bypasses the 20Hz server tick and 16-chunk cap once validated.
+        if (!session.manager.sparseAtLevel(level)) {
+            if (!sparseValidation.rawWorkerFailed
+                    && sparseValidation.allows(requestEpoch, RAW_VALIDATION_SLOT, Config.lodValidateSurfaceSamples)
+                    && dispatchDirectRaw(session, key, cx, cz, session.visitedRegions)) {
+                return true;
+            }
+            return false;
+        }
+
+        if (checkedSparsePending != 0 && !canQueue) return false;
+        if (!allowWorkerQueue && sparseOutstanding.get() >= sparseLimit(session.manager)) return false;
+
+        int sparseLevel = Math.min(4, level);
+        boolean direct = level >= 5 || fast && session.manager.sparseAtLevel(level);
+        // A native visit can still occur before the worker publishes. Pass
+        // the visit marker through generation and client application.
+        if (!direct || !sparseValidation.allows(requestEpoch, sparseLevel, Config.lodValidateSurfaceSamples)) return false;
+
+        if (checkedSparsePending == 0 && dispatchSparse(session, key, sparseLevel, null, session.visitedRegions)) {
+            recordDirectSparse(level);
+            return true;
+        }
+        return canQueue && queueCheckedSparse(new CheckedSparseRequest(session, key, level, session.visitedRegions));
+    }
+
+    /** Direct unvisited L0/L1/L2 worker dispatch using GPU density noise when available. */
+    private static boolean dispatchDirectRaw(SparseSession session, long key, int cx, int cz, LodVisitedRegions unvisited) {
+        LodManager manager = session.manager;
+        int requestEpoch = session.epoch;
+        if (rawOutstanding.get() >= rawLimit(manager) || !admitWorker(manager)) return false;
+        long seed = session.seed;
+        WorldType type = session.type;
+        LodSparseValidation validation = sparseValidation;
+        rawOutstanding.incrementAndGet();
+        LodAimTrace.Sample trace = LodWorkTrace.ENABLED ? LodAimTrace.sample(key) : null;
+        if (trace != null) trace.rawDispatch = trace.time();
+        Runnable task = () -> {
+            long start = System.nanoTime();
+            if (trace != null) trace.rawStart = trace.time();
+            boolean asynchronous = false, gpuAdmitted = false;
+            try {
+                if (requestEpoch != epoch) return;
+                if (unvisited != null && unvisited.mightHaveLoaded(cx, cz)) {
+                    manager.cancelSample(key, requestEpoch);
+                    return;
+                }
+                if (manager.generationLevel(cx, cz) < 0) {
+                    manager.cancelSample(key, requestEpoch);
+                    return;
+                }
+                if (validation.rawWorkerFailed) {
+                    enqueueForServer(key, requestEpoch);
+                    return;
+                }
+                SeedContext context = seedContext(requestEpoch, seed, type);
+                boolean gpuEligible = !gpuRawDisabled && LodGpuNoise.available()
+                        && (gpuRawChecks.get() < 4 || gpuRawApproved.get() != 0);
+                gpuAdmitted = gpuEligible && admitGpu(manager);
+                if (gpuAdmitted) {
+                    LodNoiseModel model = ((LodHooks.Generator) context.generator).lodNoiseModel(seed);
+                    LodRawTerrain terrain = new LodRawTerrain(context.biomes, model, cx, cz);
+                    boolean verify = VERIFY_GPU || gpuRawChecks.getAndIncrement() < 4;
+                    if (trace != null) trace.gpu = trace.time();
+                    LodGpuNoise.submit(requestEpoch, terrain, (batch, offset, error) -> {
+                        if (trace != null) trace.callback = trace.time();
+                        Runnable finish = () -> {
+                            if (trace != null) trace.finish = trace.time();
+                            try {
+                                if (requestEpoch != epoch) return;
+                                SeedContext ctx = seedContext(requestEpoch, seed, type);
+                                LodSample sample = null;
+                                if (error == null && !LodGpuNoise.failed()) {
+                                    sample = terrain.finish(batch.values, offset, ((LodHooks.Generator) ctx.generator).lodStoneNoise());
+                                }
+                                if (sample == null) {
+                                    gpuRawFallbacks.incrementAndGet();
+                                    if (ctx.raw == null) ctx.raw = new RawTerrain(false);
+                                    sample = ctx.raw.sample(ctx.generator, ctx.biomes, cx, cz);
+                                } else if (verify) {
+                                    if (ctx.raw == null) ctx.raw = new RawTerrain(false);
+                                    LodSample expected = ctx.raw.sample(ctx.generator, ctx.biomes, cx, cz);
+                                    if (!sameSurface(expected, sample)) {
+                                        gpuRawDisabled = true;
+                                        gpuMismatches.incrementAndGet();
+                                        System.err.println("[Claritas GPU raw] Parity mismatch at " + cx + "," + cz + "; falling back to CPU raw.");
+                                        LodSample.recycle(sample);
+                                        sample = expected;
+                                    } else {
+                                        gpuRawApproved.set(1);
+                                        gpuRawSamples.incrementAndGet();
+                                    }
+                                } else {
+                                    gpuRawSamples.incrementAndGet();
+                                }
+                                LodDecorator.decorate(sample);
+                                isolatedRawSamples.incrementAndGet();
+                                generated.incrementAndGet();
+                                LodSparseReduction.Result prepared = manager.prepareContact(sample);
+                                if (trace != null) { trace.rawEnd = trace.time(); trace.produced = trace.rawEnd; }
+                                generationNanos.addAndGet(System.nanoTime() - start);
+                                manager.offerSample(sample, key, requestEpoch, unvisited, prepared);
+                            } catch (Throwable failure) {
+                                if (requestEpoch == epoch) {
+                                    failure.printStackTrace();
+                                    enqueueForServer(key, requestEpoch);
+                                }
+                            } finally {
+                                rawOutstanding.decrementAndGet();
+                                finishGpuAdmission(batch);
+                            }
+                        };
+                        try {
+                            sparseWorkers.execute(finish);
+                        } catch (RejectedExecutionException failure) {
+                            rawOutstanding.decrementAndGet();
+                            finishGpuAdmission(batch);
+                            if (requestEpoch == epoch) enqueueForServer(key, requestEpoch);
+                        }
+                    });
+                    asynchronous = true;
+                    return;
+                }
+                if (context.raw == null) context.raw = new RawTerrain(false);
+                LodSample sample = context.raw.sample(context.generator, context.biomes, cx, cz);
+                if (requestEpoch != epoch) return;
+                LodDecorator.decorate(sample);
+                isolatedRawSamples.incrementAndGet();
+                generated.incrementAndGet();
+                LodSparseReduction.Result prepared = manager.prepareContact(sample);
+                if (trace != null) trace.rawEnd = trace.time();
+                generationNanos.addAndGet(System.nanoTime() - start);
+                manager.offerSample(sample, key, requestEpoch, unvisited, prepared);
+            } catch (Throwable failure) {
+                if (requestEpoch == epoch) {
+                    validation.rawWorkerFailed = true;
+                    failure.printStackTrace();
+                    enqueueForServer(key, requestEpoch);
+                }
+            } finally {
+                if (!asynchronous) {
+                    if (gpuAdmitted) gpuOutstanding.decrementAndGet();
+                    rawOutstanding.decrementAndGet();
+                    releaseWorker();
+                }
+            }
+        };
+        try {
+            sparseWorkers.execute(task);
+            return true;
+        } catch (RejectedExecutionException rejected) {
+            rawOutstanding.decrementAndGet();
+            releaseWorker();
+            return false;
+        }
     }
 
     private static void recordDirectSparse(int level) {
@@ -128,6 +398,10 @@ public final class LodGenerator {
     }
 
     private static void enqueueForServer(long key, int requestEpoch) {
+        if(LodWorkTrace.ENABLED){
+            LodAimTrace.Sample trace=LodAimTrace.sample(key);
+            if(trace!=null&&trace.enqueued==0)trace.enqueued=trace.time();
+        }
         queued.incrementAndGet();
         queue.add(new long[]{key, requestEpoch});
     }
@@ -141,6 +415,8 @@ public final class LodGenerator {
         sparseValidation=new LodSparseValidation(newEpoch);
         gpuChecks=new java.util.concurrent.atomic.AtomicIntegerArray(5);
         gpuApproved=new java.util.concurrent.atomic.AtomicIntegerArray(5);
+        gpuRawChecks.set(0);gpuRawApproved.set(0);gpuRawDisabled=false;
+        tileBatchSamples.set(0);gpuRawSamples.set(0);gpuRawFallbacks.set(0);
         if(LodGpuNoise.ENABLED)LodGpuNoise.reset(newEpoch);
     }
 
@@ -193,6 +469,11 @@ public final class LodGenerator {
             int cx = LodMath.chunkKeyX(req[0]), cz = LodMath.chunkKeyZ(req[0]);
             int level=t.generationLevel(cx,cz);
             if(level<0){t.cancelSample(req[0],currentEpoch);continue;}
+            LodAimTrace.Sample trace=LodWorkTrace.ENABLED&&level==0?LodAimTrace.sample(req[0]):null;
+            if(trace!=null){
+                trace.claimed=trace.time();
+                trace.atClaim=sparseOutstanding.get();trace.rawAtClaim=rawOutstanding.get();
+            }
             boolean workersFull = sparseOutstanding.get() >= sparseLimit(t);
             ensureGenerator(world);
             if(fastGenerator!=null && tickSession == null) {
@@ -231,6 +512,7 @@ public final class LodGenerator {
                 continue;
             }
             long t0 = System.nanoTime();
+            if(trace!=null)trace.serverStart=trace.time();
             LodSample s;
             try {
                 s = sample(world, cx, cz);
@@ -238,6 +520,7 @@ public final class LodGenerator {
                 e.printStackTrace();
                 s = null;
             }
+            if(trace!=null)trace.serverEnd=trace.time();
             generationNanos.addAndGet(System.nanoTime() - t0);
             generated.incrementAndGet();
             t.offerSample(s, req[0], currentEpoch);
@@ -339,7 +622,7 @@ public final class LodGenerator {
     /** Admit only after the integrated server confirms that the chunk is unloaded. */
     private static boolean dispatchRaw(LodManager manager, WorldServer world, long key, int requestEpoch, int cx, int cz) {
         LodSparseValidation validation = sparseValidation;
-        if (validation.rawWorkerFailed || validation.epoch != requestEpoch || rawOutstanding.get() >= workerCount() * 4
+        if (validation.rawWorkerFailed || validation.epoch != requestEpoch || rawOutstanding.get() >= rawLimit(manager)
                 || !admitWorker(manager)) {
             return false;
         }
@@ -355,6 +638,10 @@ public final class LodGenerator {
             WorldType type = world.getWorldInfo().getTerrainType();
             rawOutstanding.incrementAndGet();
             try {
+                if(LodWorkTrace.ENABLED){
+                    LodAimTrace.Sample trace=LodAimTrace.sample(key);
+                    if(trace!=null)trace.rawDispatch=trace.time();
+                }
                 sparseWorkers.execute(() -> generateRaw(manager, key, requestEpoch, cx, cz, seed, type, validation, reference));
             } catch (RejectedExecutionException failure) {
                 rawOutstanding.decrementAndGet();
@@ -371,6 +658,8 @@ public final class LodGenerator {
     private static void generateRaw(LodManager manager, long key, int requestEpoch, int cx, int cz, long seed,
                                     WorldType type, LodSparseValidation validation, LodSample reference) {
         long start = System.nanoTime();
+        LodAimTrace.Sample trace=LodWorkTrace.ENABLED?LodAimTrace.sample(key):null;
+        if(trace!=null)trace.rawStart=trace.time();
         try {
             if (requestEpoch != epoch) return;
             if (manager.generationLevel(cx, cz) < 0) {
@@ -399,8 +688,10 @@ public final class LodGenerator {
             LodDecorator.decorate(sample);
             isolatedRawSamples.incrementAndGet();
             generated.incrementAndGet();
+            LodSparseReduction.Result prepared=manager.prepareContact(sample);
+            if(trace!=null)trace.rawEnd=trace.time();
             generationNanos.addAndGet(System.nanoTime() - start);
-            manager.offerSample(sample, key, requestEpoch);
+            manager.offerSample(sample,key,requestEpoch,null,prepared);
         } catch (Throwable failure) {
             if (requestEpoch == epoch) {
                 validation.rawWorkerFailed = true;
@@ -421,8 +712,11 @@ public final class LodGenerator {
         WorldType type = session.type;
         LodSparseValidation validation=sparseValidation;
         if(validation.epoch!=requestEpoch||!admitWorker(t))return false;
-        sparseWorkers.execute(()->{
+        LodAimTrace.Sample trace=LodAimTrace.sample(key);
+        if(trace!=null)trace.dispatch=trace.time();
+        Runnable task = () -> {
             long begin=System.nanoTime();
+            if(trace!=null)trace.worker=trace.time();
             boolean asynchronous=false, gpuAdmitted=false;
             try {
                 if(requestEpoch!=epoch){LodSample.recycle(reference);return;}
@@ -446,8 +740,11 @@ public final class LodGenerator {
                 if(gpuAdmitted){
                     LodSparseTerrain terrain=((LodHooks.Generator)context.generator).prepareLodSparseTerrain(cx,cz,level,seed);
                     boolean verify=VERIFY_GPU||checks.getAndIncrement(level)<4;
+                    if(trace!=null)trace.gpu=trace.time();
                     LodGpuNoise.submit(requestEpoch,terrain,(batch,offset,error)->{
+                        if(trace!=null)trace.callback=trace.time();
                         Runnable finish=()->{
+                            if(trace!=null)trace.finish=trace.time();
                             try {
                                 if(requestEpoch!=epoch){LodSample.recycle(reference);return;}
                                 LodSample sample;
@@ -490,7 +787,13 @@ public final class LodGenerator {
                     releaseWorker();
                 }
             }
-        });
+        };
+        try {
+            sparseWorkers.execute(task);
+        } catch (RejectedExecutionException rejected) {
+            sparseOutstanding.decrementAndGet();
+            return false;
+        }
         return true;
     }
 
@@ -523,7 +826,10 @@ public final class LodGenerator {
             if(sample!=reference)LodSample.recycle(reference);
         }
         LodDecorator.decorate(sample);sparseSamples.incrementAndGet();generated.incrementAndGet();
-        generationNanos.addAndGet(System.nanoTime()-begin);t.offerSample(sample,key,requestEpoch,unvisited);
+        LodSparseReduction.Result reduced=t.reduceAimedSparse(sample);
+        LodAimTrace.Sample trace=LodAimTrace.sample(key);
+        if(trace!=null)trace.produced=trace.time();
+        generationNanos.addAndGet(System.nanoTime()-begin);t.offerSample(sample,key,requestEpoch,unvisited,reduced);
     }
 
     private static boolean sameSurface(LodSample a,LodSample b){

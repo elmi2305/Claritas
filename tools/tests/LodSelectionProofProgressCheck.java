@@ -33,6 +33,7 @@ public class LodSelectionProofProgressCheck {
             Class<?> proofType=Class.forName("makamys.neodymium.lod.LodManager$HorizonProof");Constructor<?> proofConstructor=proofType.getDeclaredConstructor(net.minecraft.src.Chunk.class,long.class,int.class,int.class,int[].class);proofConstructor.setAccessible(true);
             int[] tops=new int[16];Arrays.fill(tops,100);Object proof=proofConstructor.newInstance(null,1L,1,60,tops);
             LodLongMap<Object> proofs=new LodLongMap<>();proofs.put(LodMath.chunkKey(0,0),proof);proofs.put(LodMath.chunkKey(3,0),proof);set(manager,"horizonProofs",proofs);
+            set(manager,"horizon",skyline);
             int[] expectedBand={60,100};LodHooks.RenderView view=(LodHooks.RenderView)Proxy.newProxyInstance(LodHooks.class.getClassLoader(),new Class<?>[]{LodHooks.RenderView.class},(proxy,method,values)->{
                 if(method.getName().equals("claritas$beginOcclusionBatch")||method.getName().equals("claritas$endOcclusionBatch"))return null;
                 if(method.getName().equals("claritas$occlusionVolumeReady")){
@@ -71,7 +72,72 @@ public class LodSelectionProofProgressCheck {
                     ||!(boolean)cull.invoke(manager,0d,68d,0d,view))throw new AssertionError("Retiring historical sources changed current culling");
             nativePresent.remove(LodMath.chunkKey(3,0));retire.invoke(manager,nativePresent);
             if(proofs.size()!=1||(boolean)cull.invoke(manager,0d,68d,0d,view))throw new AssertionError("Retired source still authorized horizon culling");
+            proofs.put(LodMath.chunkKey(3,0),proof);
+            checkPartialDraw(manager,view,proofs,proof,proofType,proofConstructor,tops,blocked);
+            checkMovingPrism(manager,proofs,proof,ready,cull);
             System.out.println("PASS: native epochs retain private progress; opened policy cancels; publication waits for every actual occluder and native ownership");
         }finally{LodHooks.terrainRevision=terrain;LodHooks.clientDataRevision=data;}
+    }
+
+    private static void checkMovingPrism(LodManager manager,LodLongMap<Object> proofs,Object proof,
+                                         Method ready,Method cull)throws Exception {
+        TerrainHorizon skyline=new TerrainHorizon();skyline.reset(15.5,68,-15.5,1,-1);
+        skyline.add(-20,30,40,60,100);
+        set(manager,"horizon",skyline);
+        LodLongSet columns=new LodLongSet();long key=LodMath.chunkKey(0,0);columns.add(key);proofs.put(key,proof);
+        set(manager,"horizonColumns",columns);
+        boolean[] valid={true};int[] queries={0};
+        LodHooks.RenderView view=(LodHooks.RenderView)Proxy.newProxyInstance(LodHooks.class.getClassLoader(),
+                new Class<?>[]{LodHooks.RenderView.class},(proxy,method,values)->{
+                    if (!method.getName().equals("claritas$occlusionVolumeReady")) return null;
+                    Object[] expected={-1,2,-3,1,60,100};
+                    if (!Arrays.equals(values,expected)) throw new AssertionError("Motion prism lost a chunk: "+Arrays.toString(values));
+                    ++queries[0];
+                    return valid[0];
+                });
+        if (!(boolean)ready.invoke(manager,columns,view) || queries[0]!=1)
+            throw new AssertionError("The expanded native prism was not checked");
+        valid[0]=false;
+        if ((boolean)ready.invoke(manager,columns,view)) throw new AssertionError("Dirty motion neighbor passed validation");
+        int before=queries[0];
+        if ((boolean)cull.invoke(manager,16.51,68d,-16d,view) || queries[0]!=before)
+            throw new AssertionError("An eye outside the verified range checked native data");
+    }
+
+    private static void checkPartialDraw(LodManager manager,LodHooks.RenderView view,LodLongMap<Object> proofs,
+                                         Object proof,Class<?> proofType,Constructor<?> constructor,int[] tops,
+                                         Set<Long> blocked)throws Exception {
+        long left=LodMath.chunkKey(0,0), right=LodMath.chunkKey(3,0);
+        Object identity=field(proofType,"identity").get(proof);
+        Class<?> sourceType=Class.forName("makamys.neodymium.lod.LodManager$HorizonDrawSource");
+        Constructor<?> source=sourceType.getDeclaredConstructor(long.class,Object.class);
+        source.setAccessible(true);
+        ArrayList<Object> sources=new ArrayList<>();
+        sources.add(source.newInstance(left,identity));
+        sources.add(source.newInstance(right,identity));
+        TerrainHorizon skyline=new TerrainHorizon();skyline.reset(0,68,0);
+        skyline.add(-32,48,16,0,150,1);skyline.add(16,48,16,0,150,2);
+        int leftTile=skyline.proof(-130,292,8,40,60),rightTile=skyline.proof(125,292,8,40,60);
+        BitSet used=new BitSet();skyline.drawSources(used);
+        set(manager,"horizon",skyline);
+        set(manager,"horizonDrawSources",sources);
+        set(manager,"horizonUsedSources",used);
+        set(manager,"horizonReadySources",new BitSet());
+        // The native prism belongs to the captured skyline even if the tick pose advances.
+        set(manager,"camX",520d);set(manager,"camY",82d);
+        Method prepare=LodManager.class.getDeclaredMethod("readyDrawHorizonSources",LodHooks.RenderView.class);
+        prepare.setAccessible(true);
+        if (!(boolean)prepare.invoke(manager,view) || !skyline.canDrawCull(leftTile) || !skyline.canDrawCull(rightTile))
+            throw new AssertionError("Ready columns did not authorize both draw proofs");
+        blocked.add(right);
+        if (!(boolean)prepare.invoke(manager,view) || !skyline.canDrawCull(leftTile) || skyline.canDrawCull(rightTile))
+            throw new AssertionError("One pending native prism disabled or falsely retained unrelated coverage");
+        blocked.clear();
+        proofs.put(right,constructor.newInstance(null,1L,1,60,tops));
+        if (!(boolean)prepare.invoke(manager,view) || !skyline.canDrawCull(leftTile) || skyline.canDrawCull(rightTile))
+            throw new AssertionError("An old skyline accepted a different proof from the same native coordinates");
+        proofs.put(right,proof);
+        if (!(boolean)prepare.invoke(manager,view) || !skyline.canDrawCull(rightTile))
+            throw new AssertionError("Restoring the original ready source did not restore culling");
     }
 }

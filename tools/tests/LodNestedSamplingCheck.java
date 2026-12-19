@@ -59,6 +59,20 @@ public final class LodNestedSamplingCheck {
         }
     }
 
+    private static void checkExtendedRoots() {
+        check(rootLevel(512 / CELLS) == 9, "Default root changed");
+        check(rootLevel(262144 / CELLS) == 13, "Established maximum preset root changed");
+        int top = rootLevel(1048576 / CELLS);
+        check(top == 15 && tileSizeBlocks(top) == 524288, "Million-block root was clamped");
+        for (int level = 0; level <= MAX_LEVEL; ++level) {
+            int size = tileSizeBlocks(level);
+            int lo = Math.floorDiv(-30_000_000, size), hi = Math.floorDiv(29_999_999, size);
+            long corner = tileKey(level, lo, hi);
+            check(keyLevel(corner) == level && keyX(corner) == lo && keyZ(corner) == hi,
+                    "Signed edge tile did not round-trip");
+        }
+    }
+
     private void checkCachedMidpoint() throws Exception {
         int level = 6, tx = -1, tz = 2;
         Path directory = Files.createTempDirectory("claritas-nested-lod");
@@ -100,6 +114,7 @@ public final class LodNestedSamplingCheck {
     }
 
     public static void main(String[] args) throws Exception {
+        checkExtendedRoots();
         LodNestedSamplingCheck test = new LodNestedSamplingCheck();
         test.checkChildren();
         test.checkCachedMidpoint();

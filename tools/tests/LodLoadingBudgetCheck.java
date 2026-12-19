@@ -8,6 +8,16 @@ public class LodLoadingBudgetCheck {
     public static void main(String[] args){
         Config.lodLoadingSpeed=1;Config.lodThreads=1;LodLoading.applyWorkers();
         if(LodGenerator.workerCount()!=1||LodLoading.frameBudget(4_500_000)!=4_500_000)throw new AssertionError("Balanced settings changed");
+        if(LodLoading.boostZoom(2,16,0))throw new AssertionError("Balanced enabled zoom boost");
+        for(int speed:new int[]{LodLoading.ZOOM_BURST,LodLoading.ZOOM_PRIORITY}){
+            Config.lodLoadingSpeed=speed;
+            if(!LodLoading.boostZoom(2,16,0)||LodLoading.boostZoom(2,8,0)||LodLoading.boostZoom(2,16,2049)
+                    ||LodLoading.boostZoom(4,64,0)!=(speed==LodLoading.ZOOM_PRIORITY)
+                    ||LodLoading.frameBudget(4_500_000)!=4_500_000)throw new AssertionError("Zoom loading policy");
+            LodLoading.setTurbo(true);
+            if(LodLoading.boostZoom(2,16,0))throw new AssertionError("Overlapping boosts");
+            LodLoading.setTurbo(false);
+        }
         Config.lodLoadingSpeed=0;long smooth=LodLoading.frameBudget(4_500_000);
         Config.lodLoadingSpeed=2;long fast=LodLoading.frameBudget(4_500_000);
         if(smooth!=2_250_000||fast!=9_000_000)throw new AssertionError("Loading choices do not control real frame admission");

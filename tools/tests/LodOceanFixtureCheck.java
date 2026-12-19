@@ -1,11 +1,10 @@
 package makamys.neodymium.lod;
 
 import java.io.*;
-import java.lang.reflect.Method;
 import java.util.zip.*;
 import net.minecraft.src.*;
 
-/** Read-only real-world witness: compare the previous sampling path with actual intact ocean columns. */
+/** Check sampled water against the exposed surface in a read-only Anvil fixture. */
 public class LodOceanFixtureCheck {
     static NBTTagCompound read(File world,int cx,int cz)throws Exception{
         File region=new File(world,"region/r."+(cx>>5)+"."+(cz>>5)+".mca");if(!region.isFile())return null;
@@ -24,39 +23,41 @@ public class LodOceanFixtureCheck {
     public static void main(String[] args)throws Exception{
         if(args.length<1)throw new IllegalArgumentException("Pass the immutable fixture world path");
         LodMeshHeightSnapshotCheck.initializeBlocks();
-        Method scan=LodSampler.class.getDeclaredMethod("scan",LodSample.class,int.class,LodSampler.Column.class,int.class);scan.setAccessible(true);
-        int chunks=0,ocean=0,lost=0,waterX=0,waterZ=0,waterDepth=0;double nearest=Double.POSITIVE_INFINITY;
+        int chunks=0,ocean=0,waterX=0,waterZ=0,waterDepth=0,waterTop=0;double nearest=Double.POSITIVE_INFINITY;
         for(int cz=8;cz<=39;++cz)for(int cx=4;cx<=35;++cx){
             NBTTagCompound level=read(new File(args[0]),cx,cz);if(level==null)continue;++chunks;
-            byte[][] blocks=new byte[16][],add=new byte[16][],data=new byte[16][];int top=-1;
+            byte[][] blocks=new byte[16][],add=new byte[16][];int top=-1;
             NBTTagList sections=level.getTagList("Sections");
             for(int section=0;section<sections.tagCount();++section){NBTTagCompound s=(NBTTagCompound)sections.tagAt(section);int y=s.getByte("Y")&255;if(y>=16)continue;
-                blocks[y]=s.getByteArray("Blocks");data[y]=s.getByteArray("Data");add[y]=s.hasKey("Add")?s.getByteArray("Add"):null;
+                blocks[y]=s.getByteArray("Blocks");add[y]=s.hasKey("Add")?s.getByteArray("Add"):null;
                 if(blocks[y].length==4096)top=Math.max(top,y*16+15);
             }
-            LodSample fixed=LodSampler.sampleNBT(level,cx,cz,LodSample.SOURCE_DISK,-1);
+            LodSample sampled=LodSampler.sampleNBT(level,cx,cz,LodSample.SOURCE_DISK,-1);
             for(int cell=0;cell<256;++cell){
-                final int column=cell;
-                LodSampler.Column access=new LodSampler.Column(){public int id(int y){byte[] b=blocks[y>>4];if(b==null||b.length!=4096)return 0;int i=(y&15)*256+column;return (b[i]&255)|(nibble(add[y>>4],i)<<8);}
-                    public int meta(int y){return nibble(data[y>>4],(y&15)*256+column);}};
-                int exposed=top;while(exposed>=0&&!LodSampler.isSurface(access.id(exposed)))--exposed;
-                if(exposed<0||!LodSampler.isWater(access.id(exposed)))continue;++ocean;
-                int wx=cx*16+(cell&15),wz=cz*16+(cell>>4),depth=fixed.depth[cell]&255;
-                double distance=Math.hypot(wx-240.5,wz-328.5);
-                if(depth>=4&&depth<=12&&distance<nearest){nearest=distance;waterX=wx;waterZ=wz;waterDepth=depth;}
-                int roof=-1,base=-1,groundTop=top;
-                for(int y=top;y>=0;--y){int id=access.id(y);
-                    if(LodSampler.isSurface(id)){if(roof<0&&!LodSampler.isTree(id)&&!Block.blocksList[id].blockMaterial.isLiquid())roof=y;base=y;}
-                    else if(roof>=0&&base-y>=24){groundTop=y;break;}
+                int exposed=top;
+                int id=0;
+                while(exposed>=0){
+                    byte[] section=blocks[exposed>>4];
+                    int index=(exposed&15)*256+cell;
+                    id=0;
+                    if(section!=null && section.length==4096)
+                        id=(section[index]&255) | (nibble(add[exposed>>4],index)<<8);
+                    if(LodSampler.isSurface(id))break;
+                    --exposed;
                 }
-                LodSample previous=new LodSample(cx,cz,LodSample.SOURCE_DISK);scan.invoke(null,previous,cell,access,groundTop);
-                if(previous.height[cell]==exposed+1&&LodSampler.isWater(previous.block[cell]&65535))continue;
-                if(fixed.height[cell]!=exposed+1||!LodSampler.isWater(fixed.block[cell]&65535))throw new AssertionError("Fixed sampler still loses actual surface water");
-                if(lost++<16)System.out.println("Witness x="+(cx*16+(cell&15))+" z="+(cz*16+(cell>>4))+" physicalWaterTop="+(exposed+1)+" previousLodTop="+previous.height[cell]+" fixedLodTop="+fixed.height[cell]+" bedTop="+(fixed.height[cell]-(fixed.depth[cell]&255)));
+                if(!LodSampler.isWater(id))continue;
+                ++ocean;
+                int wx=cx*16+(cell&15),wz=cz*16+(cell>>4),depth=sampled.depth[cell]&255;
+                double distance=Math.hypot(wx-240.5,wz-328.5);
+                if(depth>=4&&depth<=12&&distance<nearest){nearest=distance;waterX=wx;waterZ=wz;waterDepth=depth;waterTop=exposed+1;}
+                if(sampled.height[cell]!=exposed+1||!LodSampler.isWater(sampled.block[cell]&65535)){
+                    throw new AssertionError("Ocean at x="+wx+" z="+wz+" expected water top="+(exposed+1)
+                            +" sampled top="+sampled.height[cell]+" block="+(sampled.block[cell]&65535));
+                }
             }
         }
-        if(lost==0)throw new AssertionError("This fixture area does not reproduce the lost-ocean sampling failure");
-        System.out.println("PASS: "+chunks+" saved chunks read without writes; "+ocean+" physical ocean columns; "+lost+" previously lost surfaces restored to their actual water height");
-        System.out.println("Near-water camera witness x="+waterX+" z="+waterZ+" surface=63 depth="+waterDepth+" distanceFromHorizonCamera="+nearest);
+        if(ocean==0)throw new AssertionError("Fixture contains no exposed water in the checked area");
+        System.out.println("PASS: "+ocean+" exposed water columns have the correct surface across "+chunks+" saved chunks");
+        if(Double.isFinite(nearest))System.out.println("Near-water camera witness x="+waterX+" z="+waterZ+" surface="+waterTop+" depth="+waterDepth+" distanceFromHorizonCamera="+nearest);
     }
 }

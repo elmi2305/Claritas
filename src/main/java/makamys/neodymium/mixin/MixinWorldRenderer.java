@@ -40,6 +40,16 @@ public abstract class MixinWorldRenderer implements NeodymiumWorldRenderer, LodH
     @Unique private boolean claritas$building, claritas$suppressed;
 
     public List<ChunkMesh> nd$getChunkMeshes() { return claritas$meshes; }
+
+    @Redirect(method="updateInFrustum",at=@At(value="INVOKE",
+            target="Lnet/minecraft/src/ICamera;isBoundingBoxInFrustum(Lnet/minecraft/src/AxisAlignedBB;)Z"))
+    private boolean claritas$clipCurvedSection(ICamera camera,AxisAlignedBB box){
+        if(Neodymium.isActive() && camera instanceof LodHooks.Frustum frustum
+                && Minecraft.getMinecraft().renderViewEntity != null){
+            return frustum.claritas$curvedSectionVisible(box,Minecraft.getMinecraft().renderViewEntity.getEyeHeight());
+        }
+        return camera.isBoundingBoxInFrustum(box);
+    }
     public void claritas$clip(ICamera camera,long viewStamp){
         AxisAlignedBB box=rendererBoundingBox;
         if(!claritas$clipValid||claritas$clipViewStamp!=viewStamp||box!=claritas$clipBox

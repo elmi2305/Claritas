@@ -4,8 +4,8 @@ import java.util.Objects;
 import net.minecraft.src.*;
 
 /** A worker-owned biome snapshot and cheap final surface reduction for asynchronous GPU noise. */
-public final class LodSparseTerrain {
-    private static final float[] WEIGHT=new float[25];
+public final class LodSparseTerrain implements LodGpuNoise.ColumnBatch {
+    static final float[] WEIGHT=new float[25];
     static {for(int x=-2;x<=2;++x)for(int z=-2;z<=2;++z)WEIGHT[x+2+(z+2)*5]=10f/MathHelper.sqrt_float(x*x+z*z+.2f);}
     private static final ThreadLocal<Scratch> SCRATCH=ThreadLocal.withInitial(Scratch::new);
     private static final class Scratch {
@@ -49,6 +49,12 @@ public final class LodSparseTerrain {
                     :level==3?point.at(biomes,8,cx*4-1,cz*4-1,px,pz)
                     :point.at(biomes,6,originX[index]-2,originZ[index]-2,px,pz);++index;
         }
+    }
+    @Override public LodNoiseModel model(){return model;}
+    @Override public int columns(){return columns;}
+    @Override public void writeInputs(java.nio.ByteBuffer upload){
+        for(int col=0;col<columns;++col)
+            upload.putInt(originX[col]).putInt(originZ[col]).putInt(localX[col]).putInt(localZ[col]);
     }
     private void smooth(int index,BiomeGenBase[] biomes,int stride,int x,int z){
         float v=0,b=0,total=0;BiomeGenBase center=biomes[x+2+(z+2)*stride];

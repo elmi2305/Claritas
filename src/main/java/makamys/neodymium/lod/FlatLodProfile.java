@@ -40,8 +40,8 @@ final class FlatLodProfile {
         boolean changed=false;
         for(int i=0;i<CELL_COUNT;++i)if((tile.flags[i]&LodTile.CENTER)==0){
             tile.setCell(i,sample.height[0],color,aux,top,side,(byte)(LodTile.KNOWN|LodTile.CENTER));
-            tile.setGround(i,sample.groundHeight[0],groundColor);tile.provStride[i]=0;changed=true;
-            tile.detached[i]=0;
+            tile.setGround(i,sample.groundHeight[0],groundColor);tile.setProvStride(i,(byte)0);changed=true;
+            tile.setDetached(i,0);
         }
         if(changed){++tile.dataVersion;++tile.meshInputVersion;}
     }

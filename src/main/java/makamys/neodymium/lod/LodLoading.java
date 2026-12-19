@@ -9,6 +9,13 @@ import java.util.concurrent.locks.LockSupport;
 public final class LodLoading {
     private static final long SPEEDUP_FRAME_NANOS=1_000_000_000L/15;
     private static volatile boolean turbo;
+    static final int ZOOM_BURST=3, ZOOM_PRIORITY=4;
+
+    static boolean boostZoom(int tier,double requested,double altitudeGap){
+        return requested>=16 && altitudeGap<=2048 && !turbo
+                && (Config.lodLoadingSpeed==ZOOM_PRIORITY
+                    || Config.lodLoadingSpeed==ZOOM_BURST && tier==LodZoomViewTiers.FIRST_TIER);
+    }
     private static boolean rightDown,leftDown;
     private static boolean f3Held,prefixHeld,rightHeld,leftHeld;
     public static boolean turbo(){return turbo;}

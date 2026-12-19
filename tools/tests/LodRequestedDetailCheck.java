@@ -41,19 +41,16 @@ public class LodRequestedDetailCheck {
         missing.meshComplete=true;b=build();if(b.draws.size()!=4||b.draws.contains(parent))throw new AssertionError("Completed requested children did not appear");
         splits.clear();blocked.add(parent.key);b=build();if(b.draws.contains(parent)||b.draws.size()!=4)throw new AssertionError("A blocked refinement parent was displayed");
         blocked.clear();b=build();if(b.draws.size()!=1||b.draws.get(0)!=parent)throw new AssertionError("Legitimate final coarse detail was suppressed");
-        parent.wasDrawn=true;splits.add(parent.key);missing.meshComplete=false;b=build();
+        parent.wasPublished=true;splits.add(parent.key);missing.meshComplete=false;b=build();
         if(!b.draws.contains(parent)||b.draws.size()!=4||b.fallbackMasks.get(parent)!=0xcc00)throw new AssertionError("Turning discarded an already displayed parent before replacement coverage");
-        parent.wasDrawn=false;published.add(parent.key);b=build();
-        if(!b.draws.contains(parent)||b.fallbackMasks.get(parent)!=0xcc00)throw new AssertionError("Refinement dropped published terrain while it was offscreen");
-        published.clear();
-        parent.wasDrawn=false;previews.add(parent.key);b=build();
+        parent.wasPublished=false;previews.add(parent.key);b=build();
         if(!b.draws.contains(parent)||b.draws.size()!=4||b.fallbackMasks.get(parent)!=0xcc00)throw new AssertionError("Useful distant intermediate coverage did not fill only the missing quadrant");
         if(!fallbackRequests.contains(parent))throw new AssertionError("Needed intermediate mesh was not requested");
         parent.meshComplete=false;b=build();
         if(b.draws.contains(parent)||b.draws.size()!=3||!fallbackRequests.contains(parent))throw new AssertionError("Incomplete preview was shown or useful fallback preparation was skipped");
         parent.meshComplete=true;missing.meshComplete=true;b=build();
         if(b.draws.contains(parent)||fallbackRequests.contains(parent))throw new AssertionError("Already prepared children triggered unnecessary preview meshing");
-        previews.clear();parent.wasDrawn=true;missing.meshComplete=false;
+        previews.clear();parent.wasPublished=true;missing.meshComplete=false;
         parent.retainedDetailStamp=0;parent.retainedDetailAllowed=false;b=build();
         if(b.draws.contains(parent)||b.draws.size()!=3)throw new AssertionError("Oversized retained satellite slab hid useful children after descent");
         parent.retainedDetailAllowed=true;b=build();
@@ -109,6 +106,7 @@ public class LodRequestedDetailCheck {
         double stable=LodProjectionConeCheck.camera(-128.659808,60,.396162).retainedCellPixels(5,Math.hypot(returnDistance,1744));
         for(int angle=0;angle<360;angle+=5)if(Math.abs(LodProjectionConeCheck.camera(angle,angle%80,.396162).retainedCellPixels(5,Math.hypot(returnDistance,1744))-stable)>1e-10)
             throw new AssertionError("Retained slab guard depends on camera orientation");
+        checkApproachFallback(classify,published);
         set("camX",-.5);set("camY",175d);set("camZ",-.5);
         java.util.List<LodTile> fine=java.util.List.of(parent,missing,overview),coarse=java.util.List.of(close,parent);
         set("workLeaves",fine);set("loadingPreviewWork",coarse);
@@ -134,7 +132,29 @@ public class LodRequestedDetailCheck {
         checkRadialBackground(classify);
         checkZoomTiers(mv, projection);
         checkDrawPublication(parent);
+        checkOffscreenParentHandoff();
         System.out.println("PASS: bounded distant intermediate quadrants, no unnecessary fallback meshes, nearby/oversized rejection, retained grandchildren, fair final/coverage mesh admission");
+    }
+
+    private static void checkOffscreenParentHandoff()throws Exception {
+        // The cliff flight published this 8,192-block tile, briefly replaced
+        // it with its parent, then returned to finer demand offscreen.
+        LodTile offscreen=tile(9,-1,3,true), coarser=tile(10,-1,1,true);
+        splits.add(offscreen.key);
+        set("drawTiles",new java.util.ArrayList<LodTile>());
+        Method publish=LodManager.class.getDeclaredMethod("publishDrawSelection",java.util.List.class,
+                LodLongSet.class,java.util.IdentityHashMap.class);
+        publish.setAccessible(true);
+        if ((boolean)ready.invoke(manager,offscreen)) throw new AssertionError("Unpublished coarse mesh was admitted");
+        LodLongSet keys=new LodLongSet();keys.add(offscreen.key);
+        publish.invoke(manager,java.util.List.of(offscreen),keys,new java.util.IdentityHashMap<>());
+        keys=new LodLongSet();keys.add(coarser.key);
+        publish.invoke(manager,java.util.List.of(coarser),keys,new java.util.IdentityHashMap<>());
+        if (offscreen.wasDrawn || keys.contains(offscreen.key) || !(boolean)ready.invoke(manager,offscreen))
+            throw new AssertionError("The offscreen fallback did not survive temporary coarsening");
+        offscreen.meshComplete=false;
+        if ((boolean)ready.invoke(manager,offscreen)) throw new AssertionError("Publication history admitted an incomplete mesh");
+        splits.remove(offscreen.key);
     }
 
     private static void checkRadialCoverage(Method classify, java.nio.FloatBuffer matrix,
@@ -166,6 +186,29 @@ public class LodRequestedDetailCheck {
         if(!checkedSplit||!checkedLeaf)throw new AssertionError("Coverage did not select multiple detail levels");
     }
 
+    private static void checkApproachFallback(Method classify,LodLongSet published)throws Exception {
+        // Flight frame 12 approached a previously partial parent from 632 to 575 blocks.
+        LodTile parent=tile(5,-3,1,true);
+        set("view",LodProjectionConeCheck.camera(-128.659808,4,.396162));
+        set("camY",68.62d);set("camZ",328.5d);set("camX",-479.40489585117587d);
+        double range=LodMath.distToSquare(-479.40489585117587,328.5,-1536,512,512);
+        classify.invoke(manager,5,-3,1,range);
+        if (parent.retainedDetailAllowed || parent.loadingDetailAllowed)
+            throw new AssertionError("An unpublished approach parent gained coarse coverage");
+        published.add(parent.key);
+        classify.invoke(manager,5,-3,1,range);
+        if (parent.retainedDetailAllowed) throw new AssertionError("An entire coarse tile gained the partial margin");
+        parent.drawCoverageMask=0xcc00;
+        classify.invoke(manager,5,-3,1,range);
+        if (!parent.retainedDetailAllowed || parent.loadingDetailAllowed)
+            throw new AssertionError("A published partial parent opened the reproduced travel hole");
+        set("camX",-550d);
+        range=LodMath.distToSquare(-550,328.5,-1536,512,512);
+        classify.invoke(manager,5,-3,1,range);
+        if (parent.retainedDetailAllowed) throw new AssertionError("An oversized partial parent stayed eligible");
+        published.remove(parent.key);
+    }
+
     private static void checkRadialBackground(Method classify) throws Exception {
         double y = 131072;
         set("camY", y);
@@ -192,7 +235,9 @@ public class LodRequestedDetailCheck {
                 || !(boolean) classify.invoke(manager, coarse, 0, farZ, coarseDistance))
             throw new AssertionError("The background lost its unzoomed coverage floor");
 
-        LodView toward = LodProjectionConeCheck.camera(180, 30, .396162);
+        // The old wide lens put this cell below the 1.75 px split floor.
+        // Keep the same tile and turn, with enough focal length to resolve it.
+        LodView toward = LodProjectionConeCheck.camera(180, 45, 1.0);
         set("view", toward);
         if (!toward.visible(0, tz * (double) span, span, y)
                 || !(boolean) classify.invoke(manager, level, 0, tz, distance))

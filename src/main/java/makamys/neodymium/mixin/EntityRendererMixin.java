@@ -1,6 +1,7 @@
 package makamys.neodymium.mixin;
 
 import makamys.neodymium.lod.*;
+import makamys.neodymium.renderer.TeleportTransition;
 import net.minecraft.src.*;
 import org.objectweb.asm.Opcodes;
 import org.lwjgl.opengl.GL11;
@@ -23,6 +24,11 @@ public abstract class EntityRendererMixin implements LodHooks.Lightmap {
     }
 
     public int claritas$lightmapTexture() { return lightmapTexture.getGlTextureId(); }
+
+    @Inject(method="renderWorld",at=@At("RETURN"))
+    private void claritas$presentTeleport(float partialTick,long deadline,CallbackInfo ci) {
+        TeleportTransition.draw(mc);
+    }
 
     @Inject(method="getFOVModifier",at=@At("RETURN"),cancellable=true)
     private void claritas$zoomFov(float partialTick,boolean world,CallbackInfoReturnable<Float> cir) {
@@ -57,6 +63,7 @@ public abstract class EntityRendererMixin implements LodHooks.Lightmap {
             }
         }
         // The world and native section frustum use this projection. The hand has a separate one.
+        makamys.neodymium.benchmark.RendererBenchmark.offsetCoverageProjection(mc.displayWidth,mc.displayHeight);
         Project.gluPerspective(fov,aspect,near,far);
     }
 

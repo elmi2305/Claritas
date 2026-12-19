@@ -52,8 +52,8 @@ public final class LodRegionIO {
 
         public static TileData copyOf(LodTile t) {
             TileData copy=new TileData(t.level, t.tx, t.tz, t.height.clone(), t.color.clone(), t.aux.clone(),
-                    t.topState.clone(), t.sideState.clone(), t.ground.clone(), t.groundColor.clone(), t.flags.clone(),
-                    t.detached.clone());
+                    t.topState.clone(), t.copySideState(), t.copyGround(), t.copyGroundColor(), t.flags.clone(),
+                    t.copyDetached());
             copy.vegetation=t.vegetation;return copy;
         }
     }
@@ -105,10 +105,10 @@ public final class LodRegionIO {
                     gr[i] = in.readShort();
                 for (int i = 0; i < CELL_COUNT; i++)
                     gc[i] = in.readInt();
-                long[] detached = new long[CELL_COUNT];
                 int detachedCount = in.readUnsignedShort();
                 if (detachedCount > CELL_COUNT)
                     throw new IOException("Invalid detached surface count: " + detachedCount);
+                long[] detached = detachedCount == 0 ? null : new long[CELL_COUNT];
                 for (int i = 0; i < detachedCount; i++)
                     detached[in.readUnsignedByte()] = in.readLong();
                 TileData tile=new TileData(level, (rx << REGION_SHIFT) + lx, (rz << REGION_SHIFT) + lz, h, c, a, ts, ss, gr, gc, fl, detached);
@@ -158,11 +158,11 @@ public final class LodRegionIO {
                 for (int i = 0; i < CELL_COUNT; i++)
                     out.writeInt(t.groundColor[i]);
                 int detachedCount = 0;
-                for (long surface : t.detached)
+                if (t.detached != null) for (long surface : t.detached)
                     if (surface != 0)
                         detachedCount++;
                 out.writeShort(detachedCount);
-                for (int i = 0; i < CELL_COUNT; i++) {
+                if (detachedCount != 0) for (int i = 0; i < CELL_COUNT; i++) {
                     if (t.detached[i] != 0) {
                         out.writeByte(i);
                         out.writeLong(t.detached[i]);

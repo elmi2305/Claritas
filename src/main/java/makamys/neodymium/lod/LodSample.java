@@ -75,6 +75,21 @@ public final class LodSample {
         return true;
     }
 
+    /** Post-decoration proof. A sparse 2x2 source can still contain a
+     * nonuniform tree, snow cover, trunk or detached surface; reject those. */
+    boolean uniformQuadrants(){
+        if(minLevel!=3||source!=SOURCE_GENERATED)return false;
+        for(int i=0;i<256;i++){
+            int j=i&136; // first column of this aligned 8x8
+            if(trunk[i]!=0||detached[i]!=0||height[i]!=height[j]||block[i]!=block[j]||meta[i]!=meta[j]
+                    ||sideBlock[i]!=sideBlock[j]||sideMeta[i]!=sideMeta[j]||biome[i]!=biome[j]
+                    ||depth[i]!=depth[j]||floorBlock[i]!=floorBlock[j]||floorMeta[i]!=floorMeta[j]
+                    ||groundHeight[i]!=groundHeight[j]||groundBlock[i]!=groundBlock[j]||groundMeta[i]!=groundMeta[j])
+                return false;
+        }
+        return true;
+    }
+
     public LodSample(int chunkX, int chunkZ, int source) {
         this.chunkX = chunkX;
         this.chunkZ = chunkZ;

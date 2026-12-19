@@ -91,6 +91,8 @@ public class LodGpuDrawStateCheck {
         buildView(gpu,assemble,9,2,false,second.gpuFirstVertex);
         require(gpu.commandGroupBuilds==6,"Crossing one face boundary invalidated unrelated command groups");
         buildView(gpu,assemble,9,2,true,second.gpuFirstVertex,8);
+        if(LodGpu.INTERSECT_FACE_REGIONS)
+            require(gpu.commandRegionScans==0&&gpu.commandRegionIntersections>0,"Moving draw assembly rescanned the whole mesh list");
     }
 
     private static void checkNewlyDrawable(LodGpu gpu,LodGpuDrawState state,Method groups,LodTile existing)throws Exception{

@@ -25,6 +25,16 @@ final class LodFaceRegion {
         }
     }
     private void boundary(int axis,double value){if(value<eye[axis])lo[axis]=Math.max(lo[axis],value);else hi[axis]=Math.min(hi[axis],value);}
+    boolean hasInterval(){return expanded;}
+    /** Both proofs admit the current draw pose, including the exact fallback at an open boundary. */
+    void intersect(LodFaceRegion other){
+        expanded &= other.expanded;
+        if(!expanded)return;
+        for(int axis=0;axis<3;++axis){
+            lo[axis]=Math.max(lo[axis],other.lo[axis]);
+            hi[axis]=Math.min(hi[axis],other.hi[axis]);
+        }
+    }
     boolean samePose(double x,double y,double z){return x==eye[0]&&y==eye[1]&&z==eye[2];}
     boolean contains(double x,double y,double z){
         return samePose(x,y,z)||expanded&&x>lo[0]&&x<hi[0]&&y>lo[1]&&y<hi[1]&&z>lo[2]&&z<hi[2];

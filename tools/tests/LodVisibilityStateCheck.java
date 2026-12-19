@@ -96,6 +96,34 @@ public class LodVisibilityStateCheck {
         manager.drawGeometryChanged(shifted,4,old);
         settle(manager,state,true);
         if(number(manager,"statDrawnTiles")!=1)throw new AssertionError("Equal-count mesh with changed horizontal bounds stayed hidden");
+
+        TerrainHorizon ridges=new TerrainHorizon();
+        ridges.reset(0,70,0);
+        ridges.add(-32,48,16,0,150,1);
+        ridges.add(16,48,16,0,150,2);
+        LodTile left=new LodTile(2,-2,4),right=new LodTile(2,2,4);
+        left.gpuVertexCount=right.gpuVertexCount=4;
+        left.publishMeshBounds(0,0,40,60,new float[]{-130,40,292,-125,60,296});
+        right.publishMeshBounds(0,0,40,60,new float[]{125,40,292,130,60,296});
+        put(manager,"horizon",ridges);
+        put(manager,"drawTiles",List.of(left,right));
+        put(manager,"drawTilesRevision",++draw);
+        probe.boundary=300;matrix.put(0,matrix.get(0)+.125f);frustum.update(matrix,matrix,0,70,0,0);
+        settle(manager,state,true);
+        if(number(manager,"statDrawnTiles")!=2)throw new AssertionError("Unchecked ridge source hid a tile");
+        BitSet ready=new BitSet();ready.set(1,3);
+        ridges.updateDrawSources(ready,true);
+        settle(manager,state,true);
+        if(number(manager,"statDrawnTiles")!=0)throw new AssertionError("Validated ridges failed to hide both tiles");
+        long proofs=number(manager,"horizonQueriesBuilt");
+        ready.clear(1);ridges.updateDrawSources(ready,false);
+        settle(manager,state,true);
+        if(!List.of(left).equals(field(LodManager.class,"visible").get(manager)))
+            throw new AssertionError("An unavailable native source affected the wrong screen sector");
+        ready.set(1);ridges.updateDrawSources(ready,true);
+        settle(manager,state,true);
+        if(number(manager,"statDrawnTiles")!=0 || number(manager,"horizonQueriesBuilt")!=proofs)
+            throw new AssertionError("Readiness changes did not reuse the geometric proof");
         System.out.println("PASS: stable visibility, 500 oracle comparisons, deferred proofs and equal-count horizontal changes");
     }
 }

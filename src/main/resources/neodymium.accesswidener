@@ -1,4 +1,5 @@
 accessWidener v1 named
+accessible class api/world/ChunkTrackerEntry
 accessible class net/minecraft/src/SlotCreativeInventory
 accessible method net/minecraft/src/SlotCreativeInventory func_75240_a (Lnet/minecraft/src/SlotCreativeInventory;)Lnet/minecraft/src/Slot;
 accessible field net/minecraft/src/GuiContainer guiLeft I

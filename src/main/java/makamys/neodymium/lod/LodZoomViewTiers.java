@@ -14,8 +14,12 @@ final class LodZoomViewTiers {
     private int nextSlot;
     private int resumedTier;
 
-    static double refinement(double zoom, int tier) {
-        return Math.max(1, zoom / tier);
+    static double target(double opticalZoom,boolean halfDetail){
+        return halfDetail?Math.max(1,opticalZoom*.5):opticalZoom;
+    }
+
+    static double refinement(double opticalZoom,double terrainTarget,int tier){
+        return opticalZoom/Math.min(terrainTarget,tier);
     }
 
     void clear() {

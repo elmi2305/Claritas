@@ -4,6 +4,7 @@ import makamys.neodymium.Compat;
 import makamys.neodymium.ElementType;
 import makamys.neodymium.Neodymium;
 import makamys.neodymium.Phase;
+import makamys.neodymium.item.TeleportWand;
 import net.minecraft.src.Minecraft;
 import net.minecraft.src.FontRenderer;
 import net.minecraft.src.Profiler;
@@ -34,6 +35,24 @@ public class MinecraftMixin {
 
     @Shadow
     public String debugProfilerName;
+
+    @Inject(method = "clickMouse", at = @At("HEAD"), cancellable = true)
+    private void claritas$useTeleportWand(int button, CallbackInfo ci) {
+        Minecraft mc = (Minecraft) (Object) this;
+        if ((button == 0 || button == 1) && TeleportWand.isHeld(mc)) {
+            TeleportWand.click(mc, button == 1);
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "sendClickBlockToController", at = @At("HEAD"), cancellable = true)
+    private void claritas$preventWandMining(int button, boolean held, CallbackInfo ci) {
+        Minecraft mc = (Minecraft) (Object) this;
+        if (button == 0 && held && TeleportWand.isHeld(mc)) {
+            mc.playerController.resetBlockRemoving();
+            ci.cancel();
+        }
+    }
 
     // Wait for the old integrated world's save to close on in-game disconnect too.
     @Redirect(method = "loadWorld(Lnet/minecraft/src/WorldClient;Ljava/lang/String;)V",

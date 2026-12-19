@@ -1,5 +1,21 @@
 # Renderer checks
 
+`WorldCurvatureCheck.java` verifies that terrain height follows the local sphere
+normal at multiple strengths and altitudes, and that distant terrain does not
+fold over the front of the globe. Run it against the current runtime classpath.
+`SavedEntityRegionReaderCheck.java` verifies the two windmill variants and their
+saved visual state against
+`run/benchmark-fixtures/FW-SAVED-ENTITY-FAR-FLAT/region/r.0.5.mca`.
+
+Pick the check that could catch a regression in the path you changed. For water, `LodOceanFixtureCheck` verifies the sampled surface height and water material against exposed columns in the saved Anvil fixture. After building with JDK 17 and generating the runtime classpath as shown below:
+
+```powershell
+$runtime=(Get-Content .local/check-classpath.txt -Raw).Trim()
+$checks=(New-Item -ItemType Directory -Force .local/ocean-check).FullName
+javac -proc:none -cp $runtime -d $checks tools/tests/LodMeshHeightSnapshotCheck.java tools/tests/LodOceanFixtureCheck.java
+java -cp "$checks;$runtime" makamys.neodymium.lod.LodOceanFixtureCheck run/benchmark-fixture
+```
+
 `LodLoadingPriorityCheck` exercises actual low-altitude request admission beyond
 the old near band, the reserved horizon share, projected world-height bounds and
 zoom restoration in the real split predicate. `LodPartialCoverageCheck` samples

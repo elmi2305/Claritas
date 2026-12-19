@@ -24,6 +24,7 @@ public final class LodMesher {
     public static final int VERTEX_BYTES = 24;
     static final int PACKED_VERTEX_BYTES = 16;
     static final int QUAD_MATERIAL_BYTES = 8;
+    static final boolean DEFER_QUAD_MATERIALS = Boolean.getBoolean("neodymium.lod.deferQuadMaterials");
     static final String HEIGHT_SNAPSHOT_POLICY="shared-coarse-land-window-v1";
     private static final int UNKNOWN = -1;
     private static final int PHYSICAL_WATER_MAX_LEVEL = 2;
@@ -76,6 +77,7 @@ public final class LodMesher {
     public static final class Input {
         public final long key;
         public final int version;
+        final int sourceVersion;
         public final int level, tx, tz;
         public final short[] height, ground;
         public final long[] detached;
@@ -100,11 +102,13 @@ public final class LodMesher {
         public final boolean complete;
         public final boolean indexed;
         final boolean packedMaterials;
+        final boolean waveEdges;
+        final boolean captureSides;
         public final boolean flatTerrain;
         public final LodVegetation vegetation;
 
         public Input(LodStore store,LodTile t, float[][] edges, int anchorX, int anchorZ, boolean indexed,boolean flatTerrain) {
-            this(store,t,edges,anchorX,anchorZ,indexed,flatTerrain,null,false);
+            this(store,t,edges,anchorX,anchorZ,indexed,flatTerrain,null,false,false,false);
         }
 
         Input(LodStore store,LodTile t,Heights heights,int anchorX,int anchorZ,boolean indexed,boolean flatTerrain) {
@@ -112,11 +116,23 @@ public final class LodMesher {
         }
 
         Input(LodStore store,LodTile t,Heights heights,int anchorX,int anchorZ,boolean indexed,boolean flatTerrain,boolean packedMaterials) {
-            this(store,t,heights.edges,anchorX,anchorZ,indexed,flatTerrain,heights,packedMaterials);
+            this(store,t,heights,anchorX,anchorZ,indexed,flatTerrain,packedMaterials,false);
+        }
+
+        Input(LodStore store,LodTile t,Heights heights,int anchorX,int anchorZ,boolean indexed,boolean flatTerrain,
+                boolean packedMaterials,boolean waveEdges) {
+            this(store,t,heights,anchorX,anchorZ,indexed,flatTerrain,packedMaterials,waveEdges,false);
+        }
+
+        Input(LodStore store,LodTile t,Heights heights,int anchorX,int anchorZ,boolean indexed,boolean flatTerrain,
+                boolean packedMaterials,boolean waveEdges,boolean captureSides) {
+            this(store,t,heights.edges,anchorX,anchorZ,indexed,flatTerrain,heights,packedMaterials,waveEdges,captureSides);
         }
 
         private Input(LodStore store,LodTile t,float[][] edges,int anchorX,int anchorZ,boolean indexed,boolean flatTerrain,
-                      Heights heights,boolean packedMaterials) {
+                      Heights heights,boolean packedMaterials,boolean waveEdges,boolean captureSides) {
+            this.captureSides=captureSides;
+            this.waveEdges=waveEdges;
             this.indexed=indexed;
             this.packedMaterials=indexed&&packedMaterials;
             this.flatTerrain=flatTerrain;
@@ -125,20 +141,21 @@ public final class LodMesher {
             this.complete = t.isCompleteFor();
             this.key = t.key;
             this.version = t.meshInputVersion;
+            this.sourceVersion=t.dataVersion;
             this.level = t.level;
             this.tx = t.tx;
             this.tz = t.tz;
             this.height = t.height.clone();
             this.color = t.color.clone();
             this.aux = t.aux.clone();
-            this.ground = t.ground.clone();
-            this.detached = t.detached.clone();
-            this.groundColor = t.groundColor.clone();
+            this.ground = t.copyGround();
+            this.detached = t.copyDetached();
+            this.groundColor = t.copyGroundColorOrNull();
             this.flags = t.flags.clone();
             this.waterBedSideIcons = level <= PHYSICAL_WATER_MAX_LEVEL && t.waterCells > 0 ? new char[CELL_COUNT] : null;
             this.waterBedEdges = waterBedSideIcons==null ? null : captureWaterBedEdges(store,t);
             for (int i = 0; i < CELL_COUNT; i++) {
-                int ts = t.topState[i] & 0xFFFF, ss = t.sideState[i] & 0xFFFF;
+                int ts = t.topState[i] & 0xFFFF, ss = t.sideStateAt(i) & 0xFFFF;
                 topIcon[i] = (char) LodColors.topIcon(ts);
                 sideIcon[i] = (char) LodColors.sideIcon(ss);
                 water[i] = LodColors.isWaterState(ts);
@@ -186,9 +203,12 @@ public final class LodMesher {
         }
     }
 
-    public static final class Result {
+    public static sealed class Result permits RetryResult {
         public final long key;
         public final int version;
+        final int sourceVersion;
+        final LodSurfaceCut.Shelf cutFaces;
+        final boolean waveEdges;
         public final int anchorX, anchorZ;
         /** Only the first {@link #dataLength} bytes are part of the mesh. */
         public final byte[] data;
@@ -211,6 +231,10 @@ public final class LodMesher {
                 byte[] directions, PayloadPool payloads) {
             this.key = in.key;
             this.version = in.version;
+            this.sourceVersion=in.sourceVersion;
+            // Immutable worker snapshot for exact partial-parent side closure.
+            this.cutFaces=in.captureSides&&vertexCount>0?LodSurfaceCut.capture(in):null;
+            this.waveEdges=in.waveEdges;
             this.good = in.good;
             this.complete = in.complete;
             this.packedMaterials = in.packedMaterials;
@@ -247,6 +271,15 @@ public final class LodMesher {
         }
     }
 
+    /** Only a recovery job carries its originating tile until final retirement.
+     * Normal results keep their exact field layout and payload ownership. */
+    static final class RetryResult extends Result {
+        final LodTile owner;
+        private RetryResult(LodTile owner,Input in,byte[] src,int bytes,int count,int min,int max,byte[] dirs,PayloadPool pool){
+            super(in,src,bytes,count,min,max,dirs,pool);this.owner=owner;
+        }
+    }
+
     /** Stable partition of complete quads: top,-X,+X,-Z,+Z,bottom,other.
      * Preserve all original vertices and AO diagonals. */
     private static byte[] sortFaces(byte[] source, int vertices, boolean packedMaterials, int length,
@@ -272,8 +305,17 @@ public final class LodMesher {
         for(int q=0;q<quads;++q){
             int d=directions[q], first=next[d], at=q*quadBytes;
             if(packedMaterials){
-                for(int v=0;v<4;++v)
-                    System.arraycopy(source,at+v*VERTEX_BYTES,sorted,(first+v)*PACKED_VERTEX_BYTES,PACKED_VERTEX_BYTES);
+                // The packed shader already supplies opacity separately. Use
+                // the color's spare alpha byte to flag quads that need no
+                // material at the vertex stage (water and local light do).
+                byte deferred = 0;
+                if(DEFER_QUAD_MATERIALS && (data.getInt(at + 20) & (3 << 18)) == 0)
+                    deferred = (byte) 255;
+                for(int v=0;v<4;++v){
+                    int channel = (first+v)*PACKED_VERTEX_BYTES;
+                    System.arraycopy(source,at+v*VERTEX_BYTES,sorted,channel,PACKED_VERTEX_BYTES);
+                    if(DEFER_QUAD_MATERIALS)sorted[channel+15]=deferred;
+                }
                 // Every emitted quad has one auxiliary color and one material word.
                 System.arraycopy(source,at+PACKED_VERTEX_BYTES,sorted,materialStart+(first/4)*QUAD_MATERIAL_BYTES,QUAD_MATERIAL_BYTES);
             }else System.arraycopy(source,at,sorted,first*VERTEX_BYTES,quadBytes);
@@ -288,6 +330,8 @@ public final class LodMesher {
     private final int[] cornerAo = new int[CELL_COUNT];
     private int minY, maxY;
     private float eps;
+    private float dryVerticalOverlap;
+    private float quarterInset;
     private boolean indexed;
     private int quadVertex;
 
@@ -320,9 +364,9 @@ public final class LodMesher {
                 int z=dir>=2 ? (dir==2?CELLS-1:0) : along;
                 int k=z*CELLS+x,top=neighbor.topState[k]&65535;
                 if((neighbor.flags[k]&LodTile.CENTER)==0 || !LodColors.isWaterState(top)
-                        || LodColors.surfaceOffset(top)==0 || neighbor.ground[k]>=neighbor.height[k])continue;
-                int icon=LodColors.topIcon(neighbor.sideState[k]&65535);
-                if(icon>0&&icon<=4095)beds[dir*CELLS+along]=neighbor.ground[k];
+                        || LodColors.surfaceOffset(top)==0 || neighbor.groundAt(k)>=neighbor.height[k])continue;
+                int icon=LodColors.topIcon(neighbor.sideStateAt(k)&65535);
+                if(icon>0&&icon<=4095)beds[dir*CELLS+along]=neighbor.groundAt(k);
             }
         }
         return beds;
@@ -410,12 +454,15 @@ public final class LodMesher {
         cr.underside = true;
         for (int k = 0; k < CELL_COUNT; k++) {
             boolean known = known(in, k);
-            boolean detailed = !in.water[k] && in.vegetation != null && in.vegetation.hasGroundDetail(k, in.detached[k]);
-            boolean crown = known && in.level <= 2 && in.groundColor[k] != 0 && in.ground[k] < in.height[k] - 1 && !in.water[k];
+            boolean detailed = !in.water[k] && in.vegetation != null && in.vegetation.hasGroundDetail(k, in.detached == null ? 0L : in.detached[k]);
+            boolean crown = known && in.level <= 2 && in.groundColor != null && in.groundColor[k] != 0 && in.ground[k] < in.height[k] - 1 && !in.water[k];
             g.present[k] = known && (!detailed || in.ground[k]>0);
             g.h[k] = crown || detailed ? in.ground[k] : in.height[k]+in.topOffset[k];
             g.nh[k] = g.present[k] ? g.h[k] : UNKNOWN;
-            g.floor[k] = eps; // emitSide subtracts eps: keep even the overlap at or above world Y=0.
+            // Horizontal raster overlap must not set the base height
+            // of a distant dry bank. Use the same vertical amount as
+            // emitSide so the lower vertex never falls below Y=0.
+            g.floor[k] = in.water[k]?eps:dryVerticalOverlap;
             if (crown) {
                 // Ground below the trees: its own color; walls show the fill (dirt).
                 g.topColor[k] = in.groundColor[k];
@@ -487,6 +534,9 @@ public final class LodMesher {
     private final int[] skyLight = new int[CELL_COUNT];
 
     public Result build(Input in) {
+        return build(in,null);
+    }
+    Result build(Input in,LodTile retryOwner) {
         indexed=in.indexed;quadVertex=0;
         buf.clear();
         minY = Integer.MAX_VALUE;
@@ -497,6 +547,13 @@ public final class LodMesher {
         // Quads overlap their neighbors very slightly so that T-junctions between differently merged
         // quads can not leave pixel-sized holes.
         eps = in.flatTerrain?.002f:0.02f*c;
+        // At L12 2% of a cell is 81.92 blocks, above sea level
+        // and even many hilltops. Keep the width for XZ seams, but
+        // close the actual dry height interval independently. Other
+        // loading modes and liquid faces retain their existing rules.
+        boolean distantBanks=in.captureSides&&in.complete&&in.level>=10&&!in.flatTerrain;
+        dryVerticalOverlap=distantBanks?.02f:eps;
+        quarterInset=distantBanks?2*Math.ulp(8f*c):0;
 
         setupLayers(in);
         // A stable face sort keeps these upward quads first in both mesh layouts.
@@ -520,7 +577,7 @@ public final class LodMesher {
         if(in.vegetation!=null)emitVegetation(in,ox,oz);
         emitDetached(in, c, ox, oz);
 
-        Result result = finish(in);
+        Result result = finish(in,retryOwner);
         result.waterSurfaceVertices = waterVertices;
         return result;
     }
@@ -593,7 +650,7 @@ public final class LodMesher {
         return waterFloor(in,other) ? in.ground[other] : 0;
     }
 
-    private Result finish(Input in){
+    private Result finish(Input in,LodTile retryOwner){
         int bytes=buf.position();
         int vertices=bytes/VERTEX_BYTES;
         if (minY > maxY) {
@@ -605,7 +662,7 @@ public final class LodMesher {
         if (in.indexed && bytes > 0) {
             int quads = vertices / 4;
             if (faceDirections.length < quads) faceDirections = new byte[quads + quads / 2];
-            return new Result(in, buf.array(), bytes, vertices, minY, maxY, faceDirections, payloads);
+            return finishResult(in,retryOwner,buf.array(),bytes,vertices,faceDirections);
         }
         byte[] out;
         if (bytes == 0) out = EMPTY_PAYLOAD;
@@ -614,7 +671,11 @@ public final class LodMesher {
             out = payloads.borrow(bytes);
             System.arraycopy(buf.array(), 0, out, 0, bytes);
         }
-        return new Result(in, out, bytes, vertices, minY, maxY, null, payloads);
+        return finishResult(in,retryOwner,out,bytes,vertices,null);
+    }
+    private Result finishResult(Input in,LodTile retryOwner,byte[] src,int bytes,int vertices,byte[] dirs){
+        return retryOwner==null?new Result(in,src,bytes,vertices,minY,maxY,dirs,payloads)
+                :new RetryResult(retryOwner,in,src,bytes,vertices,minY,maxY,dirs,payloads);
     }
 
     private final char[] treeBlocks=new char[256*256];
@@ -623,6 +684,7 @@ public final class LodMesher {
      * of each side above and below the adjacent solid interval. At one-block detail
      * the original block runs provide the shape and materials instead. */
     private void emitDetached(Input in, int c, float ox, float oz) {
+        if (in.detached == null) return;
         for (int k = 0; k < CELL_COUNT; k++) {
             long surface = in.detached[k];
             if (surface == 0 || in.vegetation != null && in.vegetation.columns[k].length > 0)
@@ -702,6 +764,42 @@ public final class LodMesher {
         emitWalls(in, L, c, ox, oz);
     }
 
+    // Even coplanar water quads can meet at different projected Y
+    // after curvature and clipping. Only widen the existing sub-block
+    // overlap across a full, level, liquid-to-liquid tile edge. The
+    // non-integer source height distinguishes it from shore, ice,
+    // a different water level and unknown data.
+    static float waterLip(float[] edge,int start,int length,float h){
+        for(int j=start;j<start+length;j++)if(edge[j]!=h)return 0;
+        return 1f/16-.005f;
+    }
+
+    // At a grazing angle, 0.005 blocks can project to <1/100 of
+    // a raster subpixel. A greedily merged water edge then loses a
+    // row where a different-length quad meets it on the SAME plane.
+    // Only admit overlap *inside* a complete tile, across exact
+    // identical liquid surface heights. Cover both corners of a
+    // widened strip as well. Neither a coastline nor any different
+    // elevation, unknown, ice or external ownership can qualify.
+    static int waterJoins(boolean[] wet,float[] offset,float[] heights,
+                          int x,int z,int w,int d,float h){
+        int mask=0;
+        if(x>0&&sameLiquid(wet,offset,heights,z*16+x-1,16,d,h))mask|=1;
+        if(x+w<16&&sameLiquid(wet,offset,heights,z*16+x+w,16,d,h))mask|=2;
+        if((mask&1)!=0){x--;w++;}
+        if((mask&2)!=0)w++;
+        if(z>0&&sameLiquid(wet,offset,heights,(z-1)*16+x,1,w,h))mask|=4;
+        if(z+d<16&&sameLiquid(wet,offset,heights,(z+d)*16+x,1,w,h))mask|=8;
+        return mask;
+    }
+
+    private static boolean sameLiquid(boolean[] wet,float[] offset,float[] heights,
+                                      int k,int step,int count,float h){
+        for(int i=0;i<count;i++,k+=step)
+            if(!wet[k]||offset[k]==0||heights[k]!=h)return false;
+        return true;
+    }
+
     private void emitTops(Input in, Layer L, int c, float ox, float oz, boolean waterPass) {
         java.util.Arrays.fill(used, false);
         boolean splitWater = L == groundLayer && in.waterBedEdges != null;
@@ -735,6 +833,23 @@ public final class LodMesher {
                 float overlap = liquid ? 0.005f : eps;
                 float x0 = ox + i * c - overlap, x1 = ox + (i + w) * c + overlap;
                 float z0 = oz + j * c - overlap, z1 = oz + (j + d) * c + overlap;
+                // The submerged near layer is deliberately excluded:
+                // these are opaque distant surfaces only. The ordinary
+                // cut mask still applies to both sides in the fragment pass.
+                if(liquid&&in.captureSides&&in.complete&&in.level>=4&&!in.flatTerrain){
+                    int joins=waterJoins(in.water,in.topOffset,L.nh,i,j,w,d,h);
+                    float pad=c/32f-overlap;
+                    if((joins&1)!=0)x0-=pad;
+                    if((joins&2)!=0)x1+=pad;
+                    if((joins&4)!=0)z0-=pad;
+                    if((joins&8)!=0)z1+=pad;
+                }
+                if(liquid&&in.captureSides&&in.complete&&in.level<=7&&!in.flatTerrain){
+                    if(i==0)x0-=waterLip(in.edges[0],j,d,h);
+                    if(i+w==CELLS)x1+=waterLip(in.edges[1],j,d,h);
+                    if(j==0)z0-=waterLip(in.edges[2],i,w,h);
+                    if(j+d==CELLS)z1+=waterLip(in.edges[3],i,w,h);
+                }
                 int info = L.topIcon[k] | (water ? (1 << 18) | (in.floorIcon[k] << 20) : 0)
                         | (liquid ? 1 << 19 : 0);
                 int aux = water ? (rgba(in.aux[k])&0xFFFFFF) | (in.aux[k]&0xFF000000) : 0;
@@ -925,7 +1040,18 @@ public final class LodMesher {
         return in.edges[3][i];
     }
 
+    private static boolean edgeCell(int k){
+        return k<16||k>=240||(k&15)==0||(k&15)==15;
+    }
+
     private boolean mergeable(Input in, Layer L, int k, int other, boolean splitWater, boolean waterPass) {
+        // At a grazing angle two separately merged ocean tiles can
+        // disagree on a raster row despite exactly matching heights.
+        // Give the exposed ring common endpoints on its actual cell
+        // grid. Keep the interior greedy. This neither grows a surface
+        // across a shore nor changes water height, shade or material.
+        if(in.level>=4&&in.level<=9&&in.captureSides&&in.complete&&!in.flatTerrain
+                &&in.water[k]&&in.topOffset[k]!=0&&(edgeCell(k)||edgeCell(other)))return false;
         return !used[other] && L.present[other] && cornerAo[other] == 0 && L.h[other] == L.h[k]
                 && L.topColor[other] == L.topColor[k] && L.topIcon[other] == L.topIcon[k]
                 && L.floor[other] == L.floor[k]
@@ -935,26 +1061,33 @@ public final class LodMesher {
 
     private void emitSide(int dir, int line, int from, int to, float bottomI, float top, int rgba, int rgbaBottom, int aux, int info,
                           float ox, float oz, int c) {
-        float bottom = bottomI - eps;
+        float bottom = bottomI - ((info&(1<<18))!=0?eps:dryVerticalOverlap);
+        // At -294912 the original .01 offset rounds straight back
+        // onto the masked plane. Account for both the represented
+        // coordinate and its size after shader origin subtraction.
+        float inset=.01f;
+        int edge=line+(dir&1);
+        if(quarterInset>0&&(info&(1<<18))==0&&edge>0&&edge<CELLS&&(edge&3)==0)
+            inset=Math.max(inset,Math.max(quarterInset,2*Math.ulp((dir<2?ox:oz)+edge*c)));
         switch (dir) {
             case 0: { // -x face of column `line`
                 float x = ox + line * c, z0 = oz + from * c - eps, z1 = oz + to * c + eps;
-                wall(x, bottom, z1, x, top, z1, x, top, z0, x, bottom, z0, rgba, rgbaBottom, aux, info);
+                wall(x, bottom, z1, x, top, z1, x, top, z0, x, bottom, z0, rgba, rgbaBottom, aux, info, inset);
                 break;
             }
             case 1: { // +x face
                 float x = ox + (line + 1) * c, z0 = oz + from * c - eps, z1 = oz + to * c + eps;
-                wall(x, bottom, z0, x, top, z0, x, top, z1, x, bottom, z1, rgba, rgbaBottom, aux, info);
+                wall(x, bottom, z0, x, top, z0, x, top, z1, x, bottom, z1, rgba, rgbaBottom, aux, info, inset);
                 break;
             }
             case 2: { // -z face of row `line`
                 float z = oz + line * c, x0 = ox + from * c - eps, x1 = ox + to * c + eps;
-                wall(x0, bottom, z, x0, top, z, x1, top, z, x1, bottom, z, rgba, rgbaBottom, aux, info);
+                wall(x0, bottom, z, x0, top, z, x1, top, z, x1, bottom, z, rgba, rgbaBottom, aux, info, inset);
                 break;
             }
             default: { // +z face
                 float z = oz + (line + 1) * c, x0 = ox + from * c - eps, x1 = ox + to * c + eps;
-                wall(x1, bottom, z, x1, top, z, x0, top, z, x0, bottom, z, rgba, rgbaBottom, aux, info);
+                wall(x1, bottom, z, x1, top, z, x0, top, z, x0, bottom, z, rgba, rgbaBottom, aux, info, inset);
                 break;
             }
         }
@@ -969,13 +1102,33 @@ public final class LodMesher {
         }
     }
 
-    /** Whether the cell edge in direction {@code dir} lies on a chunk border (only levels where cells are smaller than a chunk). */
+    // At a mixed resolution cut the adjacent height used by this mesh
+    // can be *higher* than the surface that actually owns the next cell.
+    // Close the ground face with its own material, never a sky-colored
+    // proxy, projected decal, or duplicated transparent water surface.
+    static boolean sealedEdge(int level,boolean wave,int i,int j,int dir) {
+        if(level>2&&!wave)return false;
+        int along=dir<2?i:j;
+        int edge=along+(dir&1);
+        if(level>3)return edge==0||edge==CELLS;
+        return (edge&((16>>level)-1))==0;
+    }
+    // A same-tier neighbor in the source cache need not own the
+    // pixels next to this tile. In particular, a regular L4 coastal
+    // tile can meet a lower, still-published L7 ocean. Interior cuts
+    // are already handled by LodSurfaceCut; it cannot back this outer
+    // edge. Reuse normal dry ground materials, never a liquid skirt.
+    static boolean closedGroundEdge(int level,boolean wave,boolean zoomShelf,int i,int j,int dir){
+        if(sealedEdge(level,wave,i,j,dir))return true;
+        // L10+ has no internal cut shelf. A visible dry column
+        // next to an ordinary 4x4 fallback-mask boundary needs a
+        // bank even when the SAME-tier neighbor was just as tall.
+        if(!zoomShelf||level<3)return false;
+        int edge=(dir<2?i:j)+(dir&1);
+        return edge==0||edge==CELLS||(level>=10&&(edge&3)==0);
+    }
     private static boolean onChunkBorder(Input in, int i, int j, int dir) {
-        if (in.level > 2)
-            return false;
-        int perChunk = 16 >> in.level;
-        int g = dir < 2 ? in.tx * CELLS + i : in.tz * CELLS + j;
-        return (dir & 1) == 0 ? Math.floorMod(g, perChunk) == 0 : Math.floorMod(g + 1, perChunk) == 0;
+        return closedGroundEdge(in.level,in.waveEdges,in.captureSides&&in.complete&&!in.flatTerrain,i,j,dir);
     }
 
     private static boolean known(Input in, int k) {
@@ -1038,13 +1191,17 @@ public final class LodMesher {
     /** A wall quad: v0 and v3 are the bottom vertices, v1 and v2 the top ones. */
     private void wall(float x0, float y0, float z0, float x1, float y1, float z1,
                       float x2, float y2, float z2, float x3, float y3, float z3, int top, int bottom, int aux, int info) {
+        wall(x0,y0,z0,x1,y1,z1,x2,y2,z2,x3,y3,z3,top,bottom,aux,info,.01f);
+    }
+    private void wall(float x0, float y0, float z0, float x1, float y1, float z1,
+                      float x2, float y2, float z2, float x3, float y3, float z3, int top, int bottom, int aux, int info, float inset) {
         // A face exactly on +X/+Z belongs to the solid column behind it. Keep
         // rasterized positions inside that owner for BOTH mask lookup and depth
         // reprojection; otherwise a ready neighbor can erase an unready cliff.
         float nx=(y1-y0)*(z2-z0)-(z1-z0)*(y2-y0);
         float nz=(x1-x0)*(y2-y0)-(y1-y0)*(x2-x0);
-        if(nx!=0){float d=Math.signum(nx)*.01f;x0-=d;x1-=d;x2-=d;x3-=d;}
-        else if(nz!=0){float d=Math.signum(nz)*.01f;z0-=d;z1-=d;z2-=d;z3-=d;}
+        if(nx!=0){float d=Math.signum(nx)*inset;x0-=d;x1-=d;x2-=d;x3-=d;}
+        else if(nz!=0){float d=Math.signum(nz)*inset;z0-=d;z1-=d;z2-=d;z3-=d;}
         ensure(6 * VERTEX_BYTES);
         vertex(x0, y0, z0, bottom, aux, info);
         vertex(x1, y1, z1, top, aux, info);

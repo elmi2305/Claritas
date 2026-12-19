@@ -19,6 +19,7 @@ import api.config.AddonConfig;
 import java.nio.file.WatchKey;
 import makamys.neodymium.Constants;
 import makamys.neodymium.command.NeodymiumCommand;
+import makamys.neodymium.item.TeleportWand;
 import java.nio.file.WatchService;
 import org.lwjgl.input.Keyboard;
 
@@ -91,8 +92,13 @@ public class Config extends BTWAddon {
     public static boolean lodDiskCache = true;
     public static int lodThreads,lodGpuMemoryMb;
     public static int lodLoadingSpeed=1;
+
+    /** RC1 persisted Horizon as 5. It now shares the existing Zoom priority mode. */
+    public static int normalizeLoadingSpeed(int raw){return Math.max(0,Math.min(4,raw));}
     public static volatile int lodGpuWork=1;
     public static boolean lodLoadingFog=true;
+    public static boolean worldCurvature;
+    public static int worldCurvatureStrength = 100;
 
     private static boolean launchFlag(String key, boolean fallback) {
         return Boolean.parseBoolean(System.getProperty(key, Boolean.toString(fallback)));
@@ -146,6 +152,10 @@ public class Config extends BTWAddon {
         return net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("claritas-lod.properties");
     }
 
+    private static int clampCurvatureStrength(int percent) {
+        return Math.max(25, Math.min(400, percent));
+    }
+
     private static void loadLodSettings() {
         java.nio.file.Path path = lodSettingsPath();
         if (!java.nio.file.Files.isRegularFile(path)) return;
@@ -154,14 +164,16 @@ public class Config extends BTWAddon {
             settings.load(input);
             int distance = Integer.parseInt(settings.getProperty("distance", Integer.toString(lodDistance)));
             int quality = Integer.parseInt(settings.getProperty("quality", Integer.toString(lodQuality)));
-            lodDistance = Math.max(16, Math.min(makamys.neodymium.lod.LodSettings.MAX_RADIUS / 16, distance));
+            lodDistance = makamys.neodymium.lod.LodSettings.clampDistanceChunks(distance,false);
             lodQuality = Math.max(16, Math.min(512, quality == 96 ? 128 : quality == 192 ? 256 : quality));
             lodSatelliteDetail = makamys.neodymium.lod.LodSettings.clampSatelliteDetail(Integer.parseInt(
                     settings.getProperty("satelliteDetail", Integer.toString(lodSatelliteDetail))));
             lodThreads=Math.max(0,Math.min(8,Integer.parseInt(settings.getProperty("threads",Integer.toString(lodThreads)))));
-            lodLoadingSpeed=Math.max(0,Math.min(2,Integer.parseInt(settings.getProperty("loadingSpeed",Integer.toString(lodLoadingSpeed)))));
+            lodLoadingSpeed=normalizeLoadingSpeed(Integer.parseInt(settings.getProperty("loadingSpeed",Integer.toString(lodLoadingSpeed))));
             lodGpuWork=Math.max(0,Math.min(2,Integer.parseInt(settings.getProperty("gpuWork",Integer.toString(lodGpuWork)))));
             lodLoadingFog=Boolean.parseBoolean(settings.getProperty("loadingFog",Boolean.toString(lodLoadingFog)));
+            worldCurvature=Boolean.parseBoolean(settings.getProperty("curvature",Boolean.toString(worldCurvature)));
+            worldCurvatureStrength = clampCurvatureStrength(Integer.parseInt(settings.getProperty("curvatureStrength", "100")));
             lodGpuMemoryMb=Math.max(0,Math.min(16384,Integer.parseInt(settings.getProperty("gpuMemoryMb",Integer.toString(lodGpuMemoryMb)))));
             lodGenerate=Boolean.parseBoolean(settings.getProperty("generate",Boolean.toString(lodGenerate)));
             lodDiskCache=Boolean.parseBoolean(settings.getProperty("diskCache",Boolean.toString(lodDiskCache)));
@@ -171,7 +183,7 @@ public class Config extends BTWAddon {
     }
 
     public static void setLodSettings(int distance, int quality) {
-        lodDistance = Math.max(16, Math.min(makamys.neodymium.lod.LodSettings.MAX_RADIUS / 16, distance));
+        lodDistance = makamys.neodymium.lod.LodSettings.clampDistanceChunks(distance,false);
         lodQuality = Math.max(16, Math.min(512, quality));
         java.util.Properties settings = new java.util.Properties();
         settings.setProperty("distance", Integer.toString(lodDistance));
@@ -180,6 +192,8 @@ public class Config extends BTWAddon {
         settings.setProperty("threads",Integer.toString(lodThreads));settings.setProperty("loadingSpeed",Integer.toString(lodLoadingSpeed));
         settings.setProperty("gpuWork",Integer.toString(lodGpuWork));
         settings.setProperty("loadingFog",Boolean.toString(lodLoadingFog));
+        settings.setProperty("curvature",Boolean.toString(worldCurvature));
+        settings.setProperty("curvatureStrength", Integer.toString(worldCurvatureStrength));
         settings.setProperty("gpuMemoryMb",Integer.toString(lodGpuMemoryMb));settings.setProperty("generate",Boolean.toString(lodGenerate));
         settings.setProperty("diskCache",Boolean.toString(lodDiskCache));
         java.nio.file.Path path = lodSettingsPath();
@@ -224,14 +238,14 @@ public class Config extends BTWAddon {
         config.registerBoolean("enableVanillaChunkMeshes", false, "Enable building of vanilla chunk meshes. Makes it possible to switch to the vanilla renderer on the fly, at the cost of reducing chunk update performance.");
         config.registerBoolean("parallelMeshBuilding", false, "Build chunk meshes in parallel on multiple threads. Significantly improves chunk rebuild performance but may cause issues on some systems. Experimental feature.");
         config.registerBoolean("lodEnabled", true, "Render simplified level-of-detail terrain beyond the normal render distance.");
-        config.registerInt("lodDistance", 32, 16, makamys.neodymium.lod.LodSettings.MAX_RADIUS / 16, "How far LOD terrain is rendered, in chunks (256 = 4096 blocks).");
+        config.registerInt("lodDistance", 32, 16, makamys.neodymium.lod.LodSettings.FULL_WORLD / 16, "LOD distance in chunks, including the Full World value.");
         config.registerInt("lodQuality", 128, 16, 512, "LOD detail. Terrain cells are never larger than (distance / lodQuality) blocks, so detail falls off gradually with distance. Higher = more detail, more GPU and generation work.");
         config.registerInt("lodSatelliteDetail", 0, 0, 512, "Detail ceiling for wide satellite views. 0 is Auto. 512 uses the full LOD detail setting.");
         config.registerBoolean("lodGenerate", true, "In singleplayer, generate LOD data for terrain that hasn't been explored yet (in the background, on the integrated server thread).");
         config.registerInt("lodGenBudgetMs", 20, 0, 40, "At most this many milliseconds per server tick may be spent generating LOD data for unexplored terrain (only the idle part of the tick is used).");
         config.registerBoolean("lodDiskCache", true, "Cache LOD data on disk (in the neodymium-lod folder) so it doesn't need to be regenerated.");
         config.registerInt("lodThreads",0,0,8,"Background density workers. 0 selects the automatic count.");
-        config.registerInt("lodLoadingSpeed",1,0,2,"Loading frame budget: 0 smooth, 1 balanced, 2 fast. Fast spends more frame time loading.");
+        config.registerInt("lodLoadingSpeed",1,0,4,"Loading: 0 smooth, 1 balanced, 2 fast, 3 zoom burst, 4 zoom priority with aim preparation.");
         config.registerInt("lodGpuWork",1,0,2,"Terrain noise: 0 CPU only, 1 balanced GPU batches with CPU sharing during renderer speedup, 2 larger GPU batches.");
         config.registerBoolean("lodLoadingFog",true,"Hide the unbuilt terrain edge with distance fog that recedes as terrain becomes drawable.");
         config.registerInt("lodGpuMemoryMb",0,0,16384,"Shared terrain/LOD GPU allocation budget in MiB; 0 keeps the automatic 3072 MiB budget. Lower limits affect new allocations.");
@@ -261,31 +275,36 @@ public class Config extends BTWAddon {
         enableVanillaChunkMeshes = config.getBoolean("enableVanillaChunkMeshes");
         parallelMeshBuilding = config.getBoolean("parallelMeshBuilding");
         lodEnabled = config.getBoolean("lodEnabled");
-        lodDistance = config.getInt("lodDistance");
+        lodDistance = makamys.neodymium.lod.LodSettings.clampDistanceChunks(config.getInt("lodDistance"),false);
         lodQuality = config.getInt("lodQuality");
         lodSatelliteDetail = config.getInt("lodSatelliteDetail");
         lodGenerate = config.getBoolean("lodGenerate");
         lodGenBudgetMs = config.getInt("lodGenBudgetMs");
         lodDiskCache = config.getBoolean("lodDiskCache");
-        lodThreads=config.getInt("lodThreads");lodLoadingSpeed=config.getInt("lodLoadingSpeed");lodGpuMemoryMb=config.getInt("lodGpuMemoryMb");
+        lodThreads=config.getInt("lodThreads");lodLoadingSpeed=normalizeLoadingSpeed(config.getInt("lodLoadingSpeed"));lodGpuMemoryMb=config.getInt("lodGpuMemoryMb");
         lodGpuWork=config.getInt("lodGpuWork");
         lodLoadingFog=config.getBoolean("lodLoadingFog");
         loadLodSettings();
+        worldCurvature=launchFlag("btw.terrainLod.curvature",worldCurvature);
+        worldCurvatureStrength = clampCurvatureStrength(Integer.getInteger("btw.terrainLod.curvatureStrength", worldCurvatureStrength));
+        boolean benchmark=Boolean.getBoolean("btw.benchmark.auto");
         lodSatelliteDetail = makamys.neodymium.lod.LodSettings.clampSatelliteDetail(
-                Integer.getInteger("btw.terrainLod.satelliteDetail", lodSatelliteDetail));
-        lodLoadingSpeed=Math.max(0,Math.min(2,Integer.getInteger("neodymium.lod.loadingSpeed",lodLoadingSpeed)));
-        lodThreads=Math.max(0,Math.min(8,Integer.getInteger("neodymium.lod.threads",lodThreads)));
-        lodGpuWork=Math.max(0,Math.min(2,Integer.getInteger("neodymium.lod.gpuWork",lodGpuWork)));
-        lodLoadingFog=launchFlag("neodymium.lod.loadingFog",lodLoadingFog);
+                Integer.getInteger("btw.terrainLod.satelliteDetail", benchmark ? 0 : lodSatelliteDetail));
+        lodLoadingSpeed=normalizeLoadingSpeed(Integer.getInteger("neodymium.lod.loadingSpeed",benchmark?1:lodLoadingSpeed));
+        lodThreads=Math.max(0,Math.min(8,Integer.getInteger("neodymium.lod.threads",benchmark?0:lodThreads)));
+        lodGpuWork=Math.max(0,Math.min(2,Integer.getInteger("neodymium.lod.gpuWork",benchmark?1:lodGpuWork)));
+        lodLoadingFog=launchFlag("neodymium.lod.loadingFog",!benchmark&&lodLoadingFog);
         makamys.neodymium.renderer.GpuMemoryLedger.configure(lodGpuMemoryMb);
-        // Explicit launch controls override saved choices for the current session.
+        // Explicit launch controls override saved choices without persisting the benchmark workload.
         enabled = launchFlag("btw.neodymium", enabled);
         lodEnabled = launchFlag("btw.terrainLod", lodEnabled);
         if (System.getProperty("btw.terrainLod.radius") != null)
-            lodDistance = Math.max(16, Math.min(makamys.neodymium.lod.LodSettings.MAX_RADIUS / 16,
-                    Integer.getInteger("btw.terrainLod.radius", 512) / 16));
+            lodDistance = makamys.neodymium.lod.LodSettings.clampDistanceChunks(
+                    Integer.getInteger("btw.terrainLod.radius", 512) / 16,true);
         if (System.getProperty("btw.terrainLod.quality") != null)
             lodQuality = Math.max(16, Math.min(512, Integer.getInteger("btw.terrainLod.quality", 128)));
+        if (Boolean.getBoolean("btw.benchmark.auto"))
+            lodDiskCache = Boolean.getBoolean("btw.benchmark.visualOnly") && Boolean.getBoolean("btw.benchmark.visualCache");
     }
 
 
@@ -416,6 +435,7 @@ public class Config extends BTWAddon {
     public void initialize() {
         instance = this;
         NeodymiumCommand.init();
+        TeleportWand.register();
     }
     
     /*public static void flush() {

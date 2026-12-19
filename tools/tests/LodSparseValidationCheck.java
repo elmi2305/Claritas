@@ -49,7 +49,15 @@ public class LodSparseValidationCheck {
         require(LodGenerator.speedupGpuAdmissionLimit(1024,8)==896,"Speedup sky policy overcommitted CPU work");
         require(LodGenerator.speedupGpuAdmissionLimit(256,1)==256,"Single worker was limited");
         checkLateVisit(manager);
+        Config.lodLoadingSpeed=2;
         checkStagedVisit(manager);
+        for(int speed:new int[]{LodLoading.ZOOM_BURST,LodLoading.ZOOM_PRIORITY}){
+            Config.lodLoadingSpeed=speed;
+            manager.updateZoomDispatch(1,1,0,175,0,true);
+            manager.updateZoomDispatch(500_000_001L,1,0,175,0,true);
+            checkStagedVisit(manager);
+            manager.updateZoomDispatch(500_000_002L,1,0,175,0,false);
+        }
         System.out.println("PASS: epoch and level validation, bounded sparse admission, signed-region visits, and native visit retries before and after generation");
     }
 
@@ -62,14 +70,28 @@ public class LodSparseValidationCheck {
         LodLongMap<Long> requested = new LodLongMap<>();
         requested.put(key, 1L);
         set(manager, "requested", requested);
-        ConcurrentLinkedQueue<Runnable> pending = new ConcurrentLinkedQueue<>();
+        LodFirstArrivals pending = new LodFirstArrivals();
         set(manager, "mainQueue", pending);
         LodVisitedRegions guard = new LodVisitedRegions();
         manager.offerSample(LodSample.borrowSparse(x, z), key, manager.worldEpoch(), guard);
         guard.markLoaded(-32, -32);
         // Applying the original seed sample would touch the uninitialized store.
-        pending.remove().run();
+        pending.poll().run();
         require(!requested.containsKey(key), "A visited region did not retry its saved/native lookup");
+        // A contact which wins priority must still run the same late-visit
+        // guard. Reaching the deliberately uninitialized store is a failure.
+        LodTile first=new LodTile(0,x,z);
+        LodLongSet hits=new LodLongSet();hits.add(first.key);
+        set(manager,"aimPlan",new LodHorizonFocus.Plan(java.util.List.of(first),hits,System.nanoTime()+1_000_000_000L));
+        requested.put(key,1L);
+        guard=new LodVisitedRegions();
+        pending.add(()->{});
+        manager.offerSample(new LodSample(x,z,LodSample.SOURCE_GENERATED),key,manager.worldEpoch(),guard);
+        guard.markLoaded(x,z);
+        pending.poll().run();
+        require(pending.delivered()==1&&!requested.containsKey(key)&&pending.size()==1,"priority skipped late visit");
+        pending.poll().run();
+        set(manager,"aimPlan",null);
     }
 
     private static void checkStagedVisit(LodManager manager) throws Exception {
@@ -82,7 +104,7 @@ public class LodSparseValidationCheck {
         LodLongMap<Long> requested = new LodLongMap<>();
         requested.put(key, 1L);
         set(manager, "requested", requested);
-        ConcurrentLinkedQueue<Runnable> pending = new ConcurrentLinkedQueue<>();
+        LodFirstArrivals pending = new LodFirstArrivals();
         set(manager, "mainQueue", pending);
 
         LodVisitedRegions guard = new LodVisitedRegions();
@@ -96,9 +118,11 @@ public class LodSparseValidationCheck {
         LodSparseValidation checked = new LodSparseValidation(epoch);
         for (int i = 0; i < Config.lodValidateSurfaceSamples; ++i) checked.passed(level);
         validation.set(null, checked);
-        Config.lodLoadingSpeed = 2;
 
         LodGenerator.sparseOutstanding.set(LodGenerator.sparseLimit(manager));
+        require(!LodGenerator.tryIndexedSeed(key, epoch) && LodGenerator.queued.get() == 0
+                        && LodGenerator.checkedSparsePending() == 0,
+                "An indexed request that could not start created a second queue entry");
         LodGenerator.enqueue(key, epoch);
         require(LodGenerator.checkedSparsePending() == 1 && LodGenerator.queued.get() == 1,
                 "A validated absent region did not wait for a worker");
@@ -108,9 +132,11 @@ public class LodSparseValidationCheck {
         release.invoke(null);
         require(LodGenerator.checkedSparsePending() == 0 && LodGenerator.queued.get() == 0,
                 "A newly visited region remained in the generation queues");
-        pending.remove().run();
+        pending.poll().run();
         require(!requested.containsKey(key), "A staged seed request skipped its saved/native retry");
         LodGenerator.sparseOutstanding.set(0);
+        require(!LodGenerator.tryIndexedSeed(key, epoch), "Indexed admission raced past an existing native visit");
+        require(!LodGenerator.tryIndexedSeed(key, epoch - 1), "Retired epoch received an indexed dispatch");
         LodGenerator.enqueue(key, epoch - 1);
         require(LodGenerator.queued.get() == 0, "A stale world enqueued new generation");
     }

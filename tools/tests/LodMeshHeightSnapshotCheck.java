@@ -57,13 +57,55 @@ public class LodMeshHeightSnapshotCheck {
             throw new AssertionError("Packed mesh changed length, order or bounds");
         for(int i=0;i<count;++i){
             int original=i*24, vertex=i*16, material=positions+(i/4)*8;
-            if(!Arrays.equals(interleaved.data,original,original+16,packed.data,vertex,vertex+16)
+            byte expectedAlpha=interleaved.data[original+15];
+            if(LodMesher.DEFER_QUAD_MATERIALS)
+                expectedAlpha=(interleaved.data[original+22] & 0x0c)==0 ? (byte)255 : 0;
+            if(!Arrays.equals(interleaved.data,original,original+15,packed.data,vertex,vertex+15)
+                    ||packed.data[vertex+15]!=expectedAlpha
                     ||!Arrays.equals(interleaved.data,original+16,original+24,packed.data,material,material+8))
-                throw new AssertionError("Packed mesh changed a position, corner color or quad material");
+                throw new AssertionError("Packed position, RGB, alpha flag or material differs from its source quad");
         }
     }
+    // At the recorded 16x coastal seam the live same-tier neighbor
+    // can be high while the published L7 water stands at 62 8/9.
+    // Probe actual indexed quads at both crossing points, not just
+    // the eligibility predicate or a sky-colored pixel.
+    private static void dryContactCheck(){
+        LodStore store=new LodStore(r->r.state=LodStore.REGION_LOADED,false);
+        store.maxLevel=7;
+        LodTile tile=store.getOrCreate(4,44,12,0);
+        for(int i=0;i<256;++i){
+            int id=i==16*13?9:Block.grass.blockID;
+            int h=i==16*11?77:id==9?63:69;
+            tile.setCell(i,h,0xff88cc33,0xff987654,id<<4,Block.dirt.blockID<<4,(byte)(LodTile.KNOWN|LodTile.CENTER));
+        }
+        float[] relief=new float[256];float[][] edges=new float[4][16];
+        for(int i=0;i<256;++i)relief[i]=tile.height[i];
+        for(float[] side:edges)java.util.Arrays.fill(side,79);
+        LodMesher.Heights profile=new LodMesher.Heights(relief,edges);
+        for(boolean zoom:new boolean[]{false,true})for(boolean packed:new boolean[]{false,true}){
+            LodMesher.Input in=new LodMesher.Input(store,tile,profile,11264,3072,true,false,packed,false,zoom);
+            LodMesher.Result result=new LodMesher().build(in);
+            java.nio.ByteBuffer data=java.nio.ByteBuffer.wrap(result.data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            int stride=packed?LodMesher.PACKED_VERTEX_BYTES:LodMesher.VERTEX_BYTES;
+            for(float z:new float[]{180,199,219}){
+                int count=0;
+                int end=result.faceCounts[0]+result.faceCounts[1];
+                for(int i=result.faceCounts[0];i<end;i+=4){
+                    int j=i*stride;
+                    if(Math.abs(data.getFloat(j)-.01f)>.001f)continue;
+                    if(data.getFloat(j+4)>64.48f||data.getFloat(j+stride+4)<64.48f)continue;
+                    if(data.getFloat(j+8)<z||data.getFloat(j+2*stride+8)>z)continue;
+                    ++count;
+                }
+                if(count!=(zoom&&z<208?1:0))throw new AssertionError("Unexpected dry coastal edge at "+z+": "+count);
+            }
+        }
+    }
+
     public static void main(String[] args)throws Exception{
         initializeBlocks();Random random=new Random(0x6865696768747332L);LodMesher a=new LodMesher(),b=new LodMesher();long bytes=0,packedVertices=0;
+        dryContactCheck();
         for(int scene=0;scene<180;++scene){
             int level=scene%15,tx=random.nextInt(33)-16,tz=random.nextInt(33)-16;
             LodStore store=fixture(random,level,tx,tz);LodTile tile=store.getOrCreate(level,tx,tz,0);
@@ -88,6 +130,17 @@ public class LodMeshHeightSnapshotCheck {
             LodMesher.Result first=a.build(original),second=b.build(cached);same(first,second);bytes+=first.data.length;
             if(packed!=null){samePacked(second,b.build(packed));packedVertices+=second.vertexCount;}
         }
+        // Absent detached storage must produce identical actual mesh bytes to a
+        // formerly populated, now all-zero dense array for every tile orientation.
+        for(int level=0;level<=LodMath.MAX_LEVEL;level++) {
+            LodStore scene=fixture(random,level,-1,1);LodTile t=scene.get(level,-1,1);
+            if(t.hasDetachedStorage())throw new AssertionError("Empty tile allocated");
+            LodMesher.Input sparse=new LodMesher.Input(scene,t,LodMesher.gatherEdges(scene,t),0,0,true,false);
+            t.setDetached(135,789);t.setDetached(135,0);
+            LodMesher.Input dense=new LodMesher.Input(scene,t,LodMesher.gatherEdges(scene,t),0,0,true,false);
+            if(sparse.detached!=null || dense.detached==null)throw new AssertionError("Invalid dense reference");
+            same(a.build(sparse),b.build(dense));
+        }
         // A retained snapshot must not share edges/interior arrays with later captures.
         LodStore store=fixture(random,5,-1,1);LodTile tile=store.getOrCreate(5,-1,1,0);
         LodMesher.Heights first=LodMesher.captureHeights(store,tile);float[] saved=first.interior.clone();
@@ -96,7 +149,8 @@ public class LodMeshHeightSnapshotCheck {
         if(first.interior==second.interior||first.edges==second.edges||!Arrays.equals(saved,first.interior))throw new AssertionError("Snapshot aliases a later capture");
         System.out.println("PASS: 180 captures across every level, negative coordinates, unknown/coarser/finer data, water, snow, trunks and flat mode; "+bytes+" mesh bytes identical after source edits; ocean/sparse shortcut and independent snapshot lifetimes");
         if(packedVertices==0)throw new AssertionError("No packed vertices tested");
-        System.out.println("PASS: "+packedVertices+" indexed vertices preserve exact positions, colors and quad materials at 18 bytes per vertex");
+        System.out.println("PASS: "+packedVertices+" indexed vertices preserve positions, RGB and quad materials at 18 bytes per vertex"
+                +(LodMesher.DEFER_QUAD_MATERIALS?" with the expected deferred alpha flags":""));
         if(args.length>0&&args[0].equals("--timing"))timing(store,tile);
     }
     static volatile long sink;

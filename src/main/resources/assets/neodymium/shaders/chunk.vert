@@ -25,6 +25,7 @@ uniform float terrainYOffset;
 
 uniform vec3 renderOffset;
 uniform float positionScale;
+uniform vec2 curvatureRadius;
 
 out vec2 TexCoord;
 #ifdef RPLE
@@ -43,9 +44,24 @@ out vec4 Viewport;
 out vec2 FogStartEnd;
 out float FogFactor; // -1 means: disable fog
 
+vec3 curveWorldPosition(vec3 position)
+{
+	if (curvatureRadius.x <= 0.0) return position;
+	float distanceFromEye = length(position.xz);
+	float sphereRadius = max(1.0, curvatureRadius.x + position.y);
+	float angle = min(distanceFromEye / curvatureRadius.y, 1.57079632679);
+	float pastHorizon = max(0.0, distanceFromEye - angle * curvatureRadius.y);
+	float halfSine = sin(angle * 0.5);
+	if(distanceFromEye > 0.0001)
+		position.xz *= sphereRadius * sin(angle) / distanceFromEye;
+	position.y -= 2.0 * sphereRadius * halfSine * halfSine + pastHorizon;
+	return position;
+}
+
 void main()
 {
     vec4 untransformedPos = (vec4(aPos * positionScale, 1.0) + vec4(renderOffset.x, renderOffset.y + terrainYOffset, renderOffset.z, 0));
+    untransformedPos.xyz = curveWorldPosition(untransformedPos.xyz);
     vec4 eyeSpacePos = modelView * untransformedPos;
     gl_Position = proj * eyeSpacePos;
 	TexCoord = aTexCoord;
