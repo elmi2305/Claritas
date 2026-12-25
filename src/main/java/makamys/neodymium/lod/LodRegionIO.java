@@ -18,7 +18,7 @@ import static makamys.neodymium.lod.LodMath.*;
 public final class LodRegionIO {
     private static final int MAGIC = 0x4E444C44; // "NDLD"
     private static final int MIDPOINT_VERSION = 17;
-    private static final int VERSION = 18; // coarse representative chunks are shared between levels
+    private static final int VERSION = 19; // detached bases below hollow roofs, with foundation thickness
     private static final Object[] FILE_LOCKS=new Object[64];
     static{for(int i=0;i<FILE_LOCKS.length;++i)FILE_LOCKS[i]=new Object();}
     private static Object lock(File file){return FILE_LOCKS[file.getAbsolutePath().toLowerCase(Locale.ROOT).hashCode()&(FILE_LOCKS.length-1)];}
@@ -65,17 +65,21 @@ public final class LodRegionIO {
     }
 
     public static List<TileData> read(File dir, int level, int rx, int rz) throws IOException {
-        File f = fileFor(dir, level, rx, rz);
-        synchronized(lock(f)){return readLocked(f,level,rx,rz);}
+        return read(dir,level,rx,rz,false);
     }
-    private static List<TileData> readLocked(File f,int level,int rx,int rz)throws IOException{
+
+    static List<TileData> read(File dir, int level, int rx, int rz, boolean canResample) throws IOException {
+        File f = fileFor(dir, level, rx, rz);
+        synchronized(lock(f)){return readLocked(f,level,rx,rz,canResample);}
+    }
+    private static List<TileData> readLocked(File f,int level,int rx,int rz,boolean canResample)throws IOException{
         List<TileData> out = new ArrayList<>();
         if (!f.isFile())
             return out;
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(new FileInputStream(f))))) {
             if (in.readInt() != MAGIC) return out;
             int version = in.readInt();
-            if (version != VERSION && version != MIDPOINT_VERSION) return out;
+            if (version < MIDPOINT_VERSION || version > VERSION) return out;
             if (in.readInt() != level || in.readInt() != rx || in.readInt() != rz)
                 return out;
             int count = in.readInt();
@@ -113,6 +117,13 @@ public final class LodRegionIO {
                     detached[in.readUnsignedByte()] = in.readLong();
                 TileData tile=new TileData(level, (rx << REGION_SHIFT) + lx, (rz << REGION_SHIFT) + lz, h, c, a, ts, ss, gr, gc, fl, detached);
                 if(level==0 && in.readBoolean())tile.vegetation=LodVegetation.read(in);
+                // Old ground heights inside a floating build cannot be fixed
+                // from the two cached states. Re-read only those samples from
+                // Anvil. Multiplayer has no local source, so keep its data.
+                if(canResample && version<19 && detached!=null){
+                    if(level==0)continue; // exact runs belong to the entire chunk
+                    for(int i=0;i<CELL_COUNT;i++)if(detached[i]!=0)fl[i]=0;
+                }
                 out.add(tile);
             }
         }

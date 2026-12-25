@@ -3,7 +3,7 @@ package makamys.neodymium.lod;
 import java.lang.reflect.*;
 import java.util.*;
 
-/** Count actual initial selection demand and verify its projected cell bound at several heights. */
+/** Count initial demand and verify the radial seed's nominal eight-pixel cell bound. */
 public final class LodCoverageSelectionCheck {
     static void set(LodManager m,String name,Object value)throws Exception{
         Field f=LodManager.class.getDeclaredField(name);f.setAccessible(true);f.set(m,value);
@@ -12,8 +12,10 @@ public final class LodCoverageSelectionCheck {
         Class<?> u=Class.forName("sun.misc.Unsafe");Field f=u.getDeclaredField("theUnsafe");f.setAccessible(true);
         Method allocate=u.getMethod("allocateInstance",Class.class),split=LodManager.class.getDeclaredMethod("shouldSplit",int.class,int.class,int.class,double.class,boolean.class);
         split.setAccessible(true);
+        makamys.neodymium.config.Config.lodGenerate=true;
         for(double height:new double[]{175,1000,2000,4000,8000,65536}){
             LodManager m=(LodManager)allocate.invoke(f.get(null),LodManager.class);
+            set(m,"canGenerate",true);
             LodView view=LodProjectionConeCheck.camera(-128.659808,height<1000?4:60,.396162);
             set(m,"store",new LodStore(r->r.state=LodStore.REGION_LOADED,false));set(m,"horizon",new TerrainHorizon());
             set(m,"splitTiles",new LodLongSet());set(m,"blockedRefinement",new LodLongSet());set(m,"view",view);
@@ -29,14 +31,13 @@ public final class LodCoverageSelectionCheck {
                     for(int a=0;a<2;++a)for(int b=0;b<2;++b)stack.push(LodMath.tileKey(l-1,tx*2+a,tz*2+b));
                 }else if(view.visible(dx,dz,size,height)){
                     ++levels[l];double altitude=Math.max(0,height-256),range=Math.hypot(distance,altitude);
-                    double pixels=view.horizontalPixelsPerBlock(dx,dz,size,height,range)*(1<<l);maxPixels=Math.max(maxPixels,pixels);
-                    double edgeX=Math.max(0,Math.max(dx,-dx-size)),edgeZ=Math.max(0,Math.max(dz,-dz-size));
-                    if(l>0&&Math.hypot(Math.max(edgeX,edgeZ),altitude)>=1024&&pixels>8.000001)
+                    double pixels=view.retainedCellPixels(l,range);maxPixels=Math.max(maxPixels,pixels);
+                    if(l>0&&pixels>8.000001)
                         throw new AssertionError("Oversized initial cell "+pixels+" at height "+height);
                 }else ++hidden;
             }
             System.out.println("height="+height+" visible="+Arrays.stream(levels).sum()+" hidden="+hidden+" levels="+Arrays.toString(levels)+" maxCellPixels="+maxPixels);
         }
-        System.out.println("PASS: actual useful-size selection respects the distant eight-pixel cell bound");
+        System.out.println("PASS: initial coverage respects the nominal eight-pixel radial bound");
     }
 }

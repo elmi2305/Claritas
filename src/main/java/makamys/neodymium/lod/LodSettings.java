@@ -23,7 +23,8 @@ public final class LodSettings {
     public static int[] distances() { return DISTANCES.clone(); }
 
     public static int clampSatelliteDetail(int detail) {
-        return detail <= 0 ? 0 : Math.max(LodOverviewDetail.AUTO_DETAIL, Math.min(512, detail));
+        for(int preset:LodOverviewDetail.PRESETS)if(detail<=preset)return preset;
+        return 512;
     }
 
     public static boolean supports(World world) {

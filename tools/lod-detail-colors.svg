@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="606" height="298" viewBox="0 0 606 298" fill="white" font-family="Segoe UI, sans-serif" font-size="15">
+  <title>Claritas LOD colors and cell width in blocks</title>
+  <rect width="606" height="298" rx="10" fill="#141a24"/>
+  <text x="18" y="29" font-weight="bold" font-size="17">LOD detail</text>
+  <text x="584" y="29" text-anchor="end" fill="#cbd4e0">Blocks per cell edge</text>
+  <g transform="translate(18 51)"><rect width="32" height="21" rx="3" fill="#ff2020"/><text x="43" y="16">L0</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">1</text></g>
+  <g transform="translate(18 81)"><rect width="32" height="21" rx="3" fill="#23ff38"/><text x="43" y="16">L1</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">2</text></g>
+  <g transform="translate(18 111)"><rect width="32" height="21" rx="3" fill="#2040ff"/><text x="43" y="16">L2</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">4</text></g>
+  <g transform="translate(18 141)"><rect width="32" height="21" rx="3" fill="#ff42bd"/><text x="43" y="16">L3</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">8</text></g>
+  <g transform="translate(18 171)"><rect width="32" height="21" rx="3" fill="#fff000"/><text x="43" y="16">L4</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">16</text></g>
+  <g transform="translate(18 201)"><rect width="32" height="21" rx="3" fill="#00ffff"/><text x="43" y="16">L5</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">32</text></g>
+  <g transform="translate(18 231)"><rect width="32" height="21" rx="3" fill="#9d24ff"/><text x="43" y="16">L6</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">64</text></g>
+  <g transform="translate(18 261)"><rect width="32" height="21" rx="3" fill="#ff8100"/><text x="43" y="16">L7</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">128</text></g>
+  <g transform="translate(216 51)"><rect width="32" height="21" rx="3" fill="#006357"/><text x="43" y="16">L8</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">256</text></g>
+  <g transform="translate(216 81)"><rect width="32" height="21" rx="3" fill="#f9fbff"/><text x="43" y="16">L9</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">512</text></g>
+  <g transform="translate(216 111)"><rect width="32" height="21" rx="3" fill="#940035"/><text x="43" y="16">L10</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">1,024</text></g>
+  <g transform="translate(216 141)"><rect width="32" height="21" rx="3" fill="#a2ff00"/><text x="43" y="16">L11</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">2,048</text></g>
+  <g transform="translate(216 171)"><rect width="32" height="21" rx="3" fill="#37206d"/><text x="43" y="16">L12</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">4,096</text></g>
+  <g transform="translate(216 201)"><rect width="32" height="21" rx="3" fill="#ffb99a"/><text x="43" y="16">L13</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">8,192</text></g>
+  <g transform="translate(216 231)"><rect width="32" height="21" rx="3" fill="#008bff"/><text x="43" y="16">L14</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">16,384</text></g>
+  <g transform="translate(216 261)"><rect width="32" height="21" rx="3" fill="#623200"/><text x="43" y="16">L15</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">32,768</text></g>
+  <g transform="translate(414 51)"><rect width="32" height="21" rx="3" fill="#72ffb6"/><text x="43" y="16">L16</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">65,536</text></g>
+  <g transform="translate(414 81)"><rect width="32" height="21" rx="3" fill="#660096"/><text x="43" y="16">L17</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">131,072</text></g>
+  <g transform="translate(414 111)"><rect width="32" height="21" rx="3" fill="#ffcb55"/><text x="43" y="16">L18</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">262,144</text></g>
+  <g transform="translate(414 141)"><rect width="32" height="21" rx="3" fill="#003d85"/><text x="43" y="16">L19</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">524,288</text></g>
+  <g transform="translate(414 171)"><rect width="32" height="21" rx="3" fill="#ff92ed"/><text x="43" y="16">L20</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">1,048,576</text></g>
+  <g transform="translate(414 201)"><rect width="32" height="21" rx="3" fill="#446000"/><text x="43" y="16">L21</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">2,097,152</text></g>
+  <g transform="translate(414 231)"><rect width="32" height="21" rx="3" fill="#c1acff"/><text x="43" y="16">L22</text><text x="169" y="16" text-anchor="end" fill="#cbd4e0">4,194,304</text></g>
+</svg>

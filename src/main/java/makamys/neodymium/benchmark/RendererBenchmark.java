@@ -78,6 +78,10 @@ public final class RendererBenchmark {
     private static final String[] CONTINUITY_POSES={"zoom-in","turn","turn-back","zoom-out"};
     private static final double[] CONTINUITY_TIMES={.1,2,10};
     private static final String[] CONTINUITY_TIMES_NAMES={"100ms","2s","10s"};
+    private static final double[] WHEEL_ZOOM={16,8,16,32,16,1};
+    private static final String[] WHEEL_POSES={"hold16","down8","back16","up32","down16","release"};
+    private static final double[] WHEEL_TIMES={.15,1,3};
+    private static final String[] WHEEL_TIMES_NAMES={"150ms","1s","3s"};
     private static boolean zoomContinuity;
     private static boolean zoomRefine;
     private static HorizonAimRoute aimRoute;
@@ -120,6 +124,7 @@ public final class RendererBenchmark {
     private static long settingsSince;
     private static boolean settingsChecked;
     private static int settingsOriginalRadius,settingsOriginalQuality,visualStartupCapture;
+    private static int overviewStage;
     private static final double[] STARTUP_CAPTURE_SECONDS={0.1,0.5,1,3,10,60,120};
     private static Map<String,Object> settingsValidation;
     private static int handoffCapture=-1;
@@ -251,7 +256,8 @@ public final class RendererBenchmark {
                 mc.thePlayer.motionX=mc.thePlayer.motionY=mc.thePlayer.motionZ=0;return;
             }
             if(zoomStage>=0 && mc.thePlayer!=null){
-                float angle=aimRoute!=null?aimRoute.before(yaw):zoomRefine?yaw:yaw+(zoomContinuity?CONTINUITY_YAW:ZOOM_YAW_OFFSETS)[zoomStage];
+                float angle=aimRoute!=null?aimRoute.before(yaw):zoomRefine||zoomContinuity&&flag("zoomWheelSteps",false)
+                        ?yaw:yaw+(zoomContinuity?CONTINUITY_YAW:ZOOM_YAW_OFFSETS)[zoomStage];
                 float look=aimRoute==null?pitch:aimRoute.pitch(pitch);
                 mc.thePlayer.setPositionAndRotation(x,y,z,angle,look);
                 mc.thePlayer.prevRotationYaw=angle;mc.thePlayer.prevRotationPitch=look;
@@ -534,6 +540,10 @@ public final class RendererBenchmark {
             double seconds=STARTUP_CAPTURE_SECONDS[visualStartupCapture];double elapsed=(now-joined)/1e9;
             if(elapsed>=seconds){String name=seconds<1?(int)(seconds*1000)+"ms":(int)seconds+"s";
                 flightImage(mc,"startup-"+name,elapsed);++visualStartupCapture;}
+        }
+        if(VISUAL_ONLY && flag("visualStartupCaptures",false) && LodManager.overviewStage()!=overviewStage){
+            overviewStage=LodManager.overviewStage();
+            if(overviewStage>0)flightImage(mc,"overview-before-L"+overviewStage,(now-joined)/1e9);
         }
         if (number("loadingSeconds",0)>0) { loadingFrame(mc,now); return; }
         if (started == 0 && now-lastProgress > 10_000_000_000L) {
@@ -1124,7 +1134,8 @@ public final class RendererBenchmark {
         }
         if(VISUAL_ONLY && !zoomDone && (flag("validationZoom",false)||flag("validationZoomContinuity",false))){
             zoomContinuity=flag("validationZoomContinuity",false);
-            if(zoomContinuity)report.put("zoomContinuityCapturePolicy","unzoomed overview, then 100ms, 2s and 10s of each transition");
+            if(zoomContinuity)report.put("zoomContinuityCapturePolicy",flag("zoomWheelSteps",false)
+                    ?"fixed heading, 150ms, 1s and 3s per wheel stop":"unzoomed overview, then 100ms, 2s and 10s of each transition");
             else {report.put("zoomPassed",true);report.put("zoomCyclesRequested",validationCycles);}
             zoomStage=0;zoomSince=System.nanoTime();zoomStable=0;
             makamys.neodymium.lod.LodZoom.benchmark((zoomContinuity?CONTINUITY_ZOOM:ZOOM_STEPS)[0]);return;
@@ -1275,21 +1286,24 @@ public final class RendererBenchmark {
     }
 
     private static void captureZoomContinuity(Minecraft mc){
+        boolean wheel=flag("zoomWheelSteps",false);
+        double[] times=wheel?WHEEL_TIMES:CONTINUITY_TIMES, stops=wheel?WHEEL_ZOOM:CONTINUITY_ZOOM;
+        String pose=(wheel?WHEEL_POSES:CONTINUITY_POSES)[zoomStage];
         double elapsed=(System.nanoTime()-zoomSince)/1e9;
-        if(elapsed<CONTINUITY_TIMES[zoomCapture])return;
-        String name="continuity-"+CONTINUITY_POSES[zoomStage]+"-"+CONTINUITY_TIMES_NAMES[zoomCapture];
+        if(elapsed<times[zoomCapture])return;
+        String name="continuity-"+pose+"-"+(wheel?WHEEL_TIMES_NAMES:CONTINUITY_TIMES_NAMES)[zoomCapture];
         flightImage(mc,name,elapsed);
-        if(++zoomCapture<CONTINUITY_TIMES.length)return;
+        if(++zoomCapture<times.length)return;
 
-        report.put("continuity-"+CONTINUITY_POSES[zoomStage]+"-ready",lodReady(mc));
+        report.put("continuity-"+pose+"-ready",lodReady(mc));
         zoomCapture=0;
-        if(++zoomStage==CONTINUITY_ZOOM.length){
+        if(++zoomStage==stops.length){
             zoomStage=-1;zoomDone=true;
             report.put("zoomContinuityCaptureCompleted",true);
             finishValidation(mc);
         }else {
             zoomSince=System.nanoTime();
-            makamys.neodymium.lod.LodZoom.benchmark(CONTINUITY_ZOOM[zoomStage]);
+            makamys.neodymium.lod.LodZoom.benchmark(stops[zoomStage]);
         }
     }
     private static void captureResidency(Minecraft mc){
@@ -1434,7 +1448,12 @@ public final class RendererBenchmark {
             for(int i=0;i<LodSettings.distances().length&&!settingsButton(menu,0).displayString.equals(fullWorldLabel);++i)click(menu,0);
             for(int i=0;i<5&&!settingsButton(menu,1).displayString.endsWith("(512)");++i)click(menu,1);
             click(menu,8);
-            for(int i=0;i<6&&!settingsButton(menu,9).displayString.endsWith("Full");++i)click(menu,9);
+            List<String> satelliteCycle=new ArrayList<>();
+            for(int i=0;i<6;++i){satelliteCycle.add(settingsButton(menu,9).displayString);click(menu,9);}
+            settingsValidation.put("satelliteCycle", satelliteCycle);
+            for(String name:new String[]{"Auto","Low","Medium","High","Ultra","Extreme"})
+                if(!satelliteCycle.contains("Satellite detail: "+name))throw new IllegalStateException("Missing satellite preset "+name);
+            for(int i=0;i<6&&!settingsButton(menu,9).displayString.endsWith("Extreme");++i)click(menu,9);
             settingsStage=3;settingsSince=System.nanoTime();return;
         }
         ScreenShotHelper.func_74292_a(output.toFile(),"lod-settings-extreme.png",mc.displayWidth,mc.displayHeight);

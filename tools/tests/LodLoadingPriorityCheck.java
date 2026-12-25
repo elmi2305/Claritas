@@ -17,7 +17,7 @@ public class LodLoadingPriorityCheck {
         FloatBuffer v=FloatBuffer.allocate(16),p=FloatBuffer.allocate(16);
         for(int i=0;i<16;++i)v.put(i,i%5==0?1:0);
         p.put(0,(float)(.8*zoom));p.put(5,(float)(1.42*zoom));
-        LodView view=new LodView();view.update(v,p,1920,1080);return view;
+        LodView view=new LodView();view.update(v,p,1920,1080,zoom);return view;
     }
     public static void main(String[] args)throws Exception{
         Class<?> u=Class.forName("sun.misc.Unsafe");Field f=u.getDeclaredField("theUnsafe");f.setAccessible(true);unsafe=f.get(null);allocate=u.getMethod("allocateInstance",Class.class);
@@ -68,17 +68,15 @@ public class LodLoadingPriorityCheck {
             require(hi-lo<=bound+1e-7,"Projected height box underbounded interior");
         }
         require(Double.isInfinite(view.verticalSpanPixels(0,-10,20,175)),"Eye-crossing box reduced detail");
-        double band=view.verticalSpanPixels(0,-131072,8192,175);
-        double fine=284.7673435;
-        require(LodLoadingPriority.horizonQuality(fine,band,122880,0)<fine,"Thin horizon kept excessive horizontal detail");
-        require(LodLoadingPriority.horizonQuality(fine,lens(64).verticalSpanPixels(0,-131072,8192,175),122880,0)==fine,"Zoom failed to restore horizon detail");
-        require(LodLoadingPriority.horizonQuality(fine,0,1024,0)==fine&&LodLoadingPriority.horizonQuality(fine,0,122880,65000)==fine,"Nearby/satellite detail changed");
+        double fine=512;
+        require(LodOverviewDetail.ringQuality(fine,0,122880,1)<fine,"No radial far taper");
+        require(LodOverviewDetail.ringQuality(fine,0,1024,1)==fine,"Nearby detail changed");
         set(manager,LodManager.class,"view",view);set(manager,LodManager.class,"horizon",new TerrainHorizon());set(manager,LodManager.class,"camY",175d);
         set(manager,LodManager.class,"selectionFarQuality",fine);set(manager,LodManager.class,"selectionQuality",512d);
         LodLongSet splits=new LodLongSet();long key=LodMath.tileKey(9,0,-16);splits.add(key);set(manager,LodManager.class,"splitTiles",splits);
         set(manager,LodManager.class,"blockedRefinement",new LodLongSet());
         Method split=LodManager.class.getDeclaredMethod("shouldSplit",int.class,int.class,int.class,double.class);split.setAccessible(true);
-        require(!(Boolean)split.invoke(manager,9,0,-16,122880d),"Actual thin horizon selector ignored pixel policy");
+        require(!(Boolean)split.invoke(manager,9,0,-16,122880d),"Actual selector ignored radial reach");
         splits.add(key);set(manager,LodManager.class,"view",lens(64));
         require((Boolean)split.invoke(manager,9,0,-16,122880d),"Actual zoom selector did not recover fine detail");
         System.out.println("PASS: nearest tile gets "+first+"/256 requests beyond old 384-block band; horizon retains "+horizon+"; "+samples+" projected interior samples enclosed; actual selector restores zoom detail");

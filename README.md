@@ -4,6 +4,8 @@ Claritas is a client-side terrain renderer for Minecraft 1.6.4 with Better
 Than Wolves Community Edition 3.1.1. It combines a modern OpenGL chunk renderer
 with blocky level-of-detail (LOD) terrain beyond the native view distance.
 
+See [what changed since 0.4.3](CHANGELOG.md).
+
 ## Use
 
 Place the built Claritas JAR in the instance's `mods` directory in place of
@@ -18,6 +20,26 @@ Balanced frame budgets. In singleplayer, hold a 16× or stronger zoom still for
 half a second near the ground to activate the boost. Moving, turning or releasing
 zoom stops it. Faster loading can lower FPS and use more terrain memory, especially
 with Zoom priority. **Balanced** remains the default.
+
+## Terrain detail
+
+Press **F3 + ↑** in a world to switch between solid LOD colors and normal rendering.
+Normal rendering is the default. Use `-Dneodymium.lod.detailColors=true` to start with colors on.
+Native chunks keep their textures. Each fallback keeps its own color until finer tiles replace it.
+The top-left key samples the visible world ten times a second. A 1x cell spans one
+block per side, a 4x cell spans four, and each step doubles that width.
+
+Detail follows distance from the camera and altitude. Turning can change which
+jobs run first, while the target rings stay in place. **Satellite detail** blends
+in between 8,192 and 32,768 blocks above the terrain envelope. **Auto** follows
+the LOD detail preset. Low, Medium, High, Ultra and Extreme set a separate
+satellite target. The old Full setting maps to Extreme.
+
+At satellite height the quick preview fills in one layer at a time. Each pass
+halves the cell width where more detail is needed. Extreme can take substantially
+longer to finish than the first view takes to appear.
+
+![LOD colors from L0 to L22 with cell widths in blocks](tools/lod-detail-colors.svg)
 
 ## Build
 

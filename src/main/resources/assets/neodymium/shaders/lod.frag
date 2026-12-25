@@ -2,6 +2,10 @@
 in vec4 Color;
 flat in vec4 Aux;
 flat in uint Info;
+flat in int detailLevel;
+uniform bool detailColors;
+
+uniform int palette[23]; // LodDetailLegend, finest first
 in vec3 APos;
 in vec3 CurvedPos;
 in float ViewDepth;
@@ -201,5 +205,11 @@ void main()
         float altitude = smoothstep(65536.0, 524288.0, -renderOffset.y);
         col = mix(col, skyLight * vec3(0.53, 0.67, 0.84), 0.40 * altitude * limb);
     }
-    FragColor = vec4(mix(fogColor.rgb, col, terrainFog(CurvedPos)), opacity);
+    // Keep all coverage and cutout tests, then replace lighting, fog and water blending.
+    if(detailColors){
+        int rgb = palette[detailLevel];
+        FragColor = vec4(vec3(rgb >> 16, (rgb >> 8) & 255, rgb & 255) / 255.0, 1.0);
+    }else{
+        FragColor = vec4(mix(fogColor.rgb, col, terrainFog(CurvedPos)), opacity);
+    }
 }

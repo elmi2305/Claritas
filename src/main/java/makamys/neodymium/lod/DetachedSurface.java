@@ -12,5 +12,15 @@ final class DetachedSurface {
     static int top(long surface) { return (int) (surface >>> 8) & 511; }
     static int topState(long surface) { return (int) (surface >>> 17) & 65535; }
     static int bottomState(long surface) { return (int) (surface >>> 33) & 65535; }
-    static int biome(long surface) { return (int) (surface >>> 49); }
+    static int biome(long surface) { return (int) (surface >>> 49) & 255; }
+
+    // Seven spare bits record the thickness of the foundation material.
+    // Older samples with no thickness still have a one-block underside.
+    static long withFoundation(long surface, int depth) {
+        return surface | (long)Math.min(127,depth) << 57;
+    }
+
+    static int foundationTop(long surface) {
+        return bottom(surface) + Math.max(1,(int)(surface >>> 57));
+    }
 }

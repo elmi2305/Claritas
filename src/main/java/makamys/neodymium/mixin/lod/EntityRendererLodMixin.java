@@ -22,6 +22,11 @@ public class EntityRendererLodMixin {
     @Unique private int claritas$fogMode;
     @Unique private float claritas$fogEnd;
 
+    @Inject(method="renderWorld",at=@At("RETURN"))
+    private void claritas$detailLegend(float partialTick,long deadline,CallbackInfo ci){
+        LodManager.drawDetailLegend(mc);
+    }
+
     @Inject(method="setupFog",at=@At("HEAD"))
     private void claritas$beginFog(int type,float partialTick,CallbackInfo ci){
         claritas$fogMode=0;

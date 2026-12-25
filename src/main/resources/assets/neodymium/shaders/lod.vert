@@ -16,7 +16,7 @@ uniform vec2 curvatureRadius;
 uniform vec3 skyLight;
 uniform sampler2D lightmap;
 uniform bool background;
-uniform bool rimPass;
+uniform int rimLevelPlusOne; // zero for ordinary meshes, parent level + 1 for generated walls
 uniform ivec4 rim[64];
 uniform vec3 fallbackRect;
 uniform mat3 eyeToWorld;
@@ -25,6 +25,7 @@ uniform mat4 inverseProjection;
 out vec4 Color;
 flat out vec4 Aux;
 flat out uint Info;
+flat out int detailLevel;
 out vec3 APos;
 out vec3 CurvedPos;
 out float ViewDepth;
@@ -45,7 +46,8 @@ void main()
     uint info;
     vec4 aux;
     vec3 columnColor;
-    if(rimPass){
+    if(rimLevelPlusOne != 0){
+        detailLevel = rimLevelPlusOne - 1;
         // Same winding and 0.01-block inset as the resident land wall.
         ivec4 r=rim[gl_VertexID/6];
         int face=r.w>>24;
@@ -68,6 +70,7 @@ void main()
         deferredQuad=-1;
 #endif
     }else{
+        detailLevel = int(round(aColor.a * 255.0)) & 127;
 #ifdef PACKED_MATERIALS
 #ifdef DEFER_QUAD_MATERIALS
     int quad = gl_VertexID / 4;

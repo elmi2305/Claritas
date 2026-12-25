@@ -134,7 +134,15 @@ public final class LodHorizonFocusCheck {
         display.observe(a);display.capture(wave,shown,java.util.List.of());
         check(!display.observe(frame(yaw,1).aim(10,175.1,.5,lens))&&display.size()==0,"movement reused eye");
         display.observe(a);display.capture(wave,shown,java.util.List.of());
-        check(!display.observe(frame(yaw,1).aim(.5,175.1,.5,lens*2))&&display.size()==0,"zoom arc crossed");
+        check(display.observe(frame(yaw,lens*.9).aim(.5,175.1,.5,lens/2)),"outgoing wheel step");
+        display.capture(wave,shown,lastView);
+        check(display.wheelZoom()==lens&&display.size()==4,"wheel lost visible raw or intermediate owner");
+        check(display.observe(frame(yaw,lens/2).aim(.5,175.1,.5,lens/2))&&display.size()==4,
+                "end of animation erased detail");
+        check(display.observe(frame(yaw,lens/2).aim(.5,175.1,.5,lens/4))&&display.wheelZoom()==lens/2,
+                "multiple steps kept the original zoom");
+        check(display.observe(frame(yaw,1).aim(.5,175.1,.5,lens))&&display.size()==4,"reversal lost detail");
+        check(!display.observe(null)&&display.size()==0&&display.wheelZoom()==0,"release kept wheel detail");
         display.observe(a);display.capture(wave,shown,java.util.List.of());
         check(!display.observe(null)&&display.size()==0,"inactive or pressure pin");
         // Supply none of the just-requested children. The next radial wave

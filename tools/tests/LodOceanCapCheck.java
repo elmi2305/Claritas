@@ -5,6 +5,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import net.minecraft.src.Block;
+import net.minecraft.src.MapColor;
 import net.minecraft.src.NBTTagCompound;
 import net.minecraft.src.NBTTagList;
 
@@ -90,8 +91,82 @@ public class LodOceanCapCheck {
             throw new AssertionError("Mesh lost the floating underside");
     }
 
+    // A hollow stepped roof with a separate dark floor. Exercise Anvil Add
+    // and Data nibbles using a spare high ID for a metadata-colored block.
+    private static void skyBuild() {
+        int id=Block.blocksList.length-1;
+        while(id>255&&Block.blocksList[id]!=null)--id;
+        if(id<=255)throw new AssertionError("No free extended block ID");
+        int opacity=Block.lightOpacity[id];
+        Block.blocksList[id]=Block.cloth;
+        Block.lightOpacity[id]=255;
+        try{
+            NBTTagCompound level=new NBTTagCompound();
+            NBTTagList sections=new NBTTagList();
+            level.setTag("Sections",sections);
+            byte[] water=new byte[4096];
+            Arrays.fill(water,(byte)9);
+            sections.appendTag(section(3,water,new byte[2048]));
+            byte[] floor=new byte[4096];
+            Arrays.fill(floor,0,512,(byte)Block.obsidian.blockID);
+            sections.appendTag(section(10,floor,new byte[2048]));
+            byte[] roof=new byte[4096],add=new byte[2048],meta=new byte[2048];
+            for(int i=0;i<256;i++){
+                int y=8-Math.max(Math.abs((i&15)-8),Math.abs((i>>4)-8));
+                int k=y*256+i, shift=(k&1)*4;
+                roof[k]=(byte)id;
+                add[k>>1]|=(byte)((id>>8)<<shift);
+                meta[k>>1]|=(byte)(14<<shift);
+            }
+            NBTTagCompound upper=section(12,roof,new byte[2048]);
+            upper.setByteArray("Add",add);upper.setByteArray("Data",meta);
+            sections.appendTag(upper);
+            LodSample sample=LodSampler.sampleNBT(level,0,0,LodSample.SOURCE_DISK,-1);
+            for(int i=0;i<256;++i){
+                long surface=sample.detached[i];
+                if(sample.height[i]!=64||sample.block[i]!=9||DetachedSurface.bottom(surface)!=160
+                        ||DetachedSurface.topState(surface)!=(id<<4|14)||sample.vegetation.columns[i].length!=2)
+                    throw new AssertionError("Floating floor became terrain at "+sample.height[i]+" in column "+i);
+            }
+            LodStore store=buildStore(sample);
+            for(int l:new int[]{0,1,2,3,4,12}){
+                LodTile tile=store.getOrCreate(l,0,0,0);
+                if(l==12){
+                    tile.setCell(0,64,0xff2244aa,0,9<<4,9<<4,(byte)(LodTile.KNOWN|LodTile.CENTER));
+                    tile.setDetached(0,sample.detached[0]);
+                }
+                LodMesher.Result mesh=new LodMesher().build(new LodMesher.Input(store,tile,
+                        LodMesher.gatherEdges(store,tile),0,0,true,false));
+                ByteBuffer v=ByteBuffer.wrap(mesh.data).order(ByteOrder.LITTLE_ENDIAN);
+                boolean roofWall=false,floorWall=false;
+                for(int p=0;p<mesh.data.length;p+=4*LodMesher.VERTEX_BYTES){
+                    float lo=256,hi=0;
+                    for(int j=0;j<4;j++){
+                        float y=v.getFloat(p+j*LodMesher.VERTEX_BYTES+4);
+                        lo=Math.min(lo,y);hi=Math.max(hi,y);
+                    }
+                    if(hi>65&&lo<160)throw new AssertionError("Wall crosses open sky at L"+l);
+                    if(hi==lo||hi<=160)continue;
+                    int icon=v.getInt(p+20)&65535;
+                    if(hi>192){
+                        if(icon!=LodColors.sideIcon(id<<4|14))throw new AssertionError("Wrong roof material at L"+l);
+                        roofWall=true;
+                    }
+                    if(lo==160&&hi==162&&icon==LodColors.sideIcon(Block.obsidian.blockID<<4))floorWall=true;
+                }
+                if(!roofWall||!floorWall)throw new AssertionError("Lost a side material at L"+l);
+            }
+        }finally{Block.blocksList[id]=null;Block.lightOpacity[id]=opacity;}
+    }
+
     public static void main(String[] args)throws Exception{
         LodMeshHeightSnapshotCheck.initializeBlocks();
+        MapColor[] colors=new MapColor[16];
+        colors[14]=MapColor.tntColor;
+        Block.cloth.setMapColorsForMetadata(colors);
+        if(LodColors.fallbackColor(Block.cloth,14)!=(0xff000000|colors[14].colorValue))
+            throw new AssertionError("Missing sprite lost its metadata map color");
+        skyBuild();
         scan=LodSampler.class.getDeclaredMethod("scanFull",LodSample.class,int.class,LodSampler.Column.class,int.class,LodVegetation.Builder.class);scan.setAccessible(true);
         int cases=0;
         for(int roof=32;roof<=54;roof+=2)for(int fluid:new int[]{8,9,10,11,Block.ice.blockID}){
@@ -119,6 +194,6 @@ public class LodOceanCapCheck {
         if (singleBlock.tiles.get(LodMath.tileKey(1, 0, 0)).detachedAt(0) == 0
                 || singleBlock.tiles.get(LodMath.tileKey(2, 0, 0)).detachedAt(0) != 0)
             throw new AssertionError("A lone block should survive the first reduction without filling a distant cell");
-        System.out.println("PASS: "+cases+" sealed fluid cavities, two bridge and lake surfaces, short saved air gaps through exact/coarse meshes, and bounded coarse roofs");
+        System.out.println("PASS: "+cases+" sealed fluid cavities, bridge and lake surfaces, short saved gaps, extended-ID hollow sky build with distinct walls at L0-L4 and L12");
     }
 }

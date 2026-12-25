@@ -37,16 +37,17 @@ public final class LodTurnCacheCheck {
         require(store.tiles.get(pending.key)==pending,"Unpublished next-selection region was evicted");
 
         set(manager,"horizon",new TerrainHorizon());set(manager,"camY",131072d);
-        set(manager,"selectionFarQuality",128d);set(manager,"splitTiles",new LodLongSet());set(manager,"blockedRefinement",new LodLongSet());
+        set(manager,"selectionFarQuality",192d);set(manager,"splitTiles",new LodLongSet());set(manager,"blockedRefinement",new LodLongSet());
         LodView overview=LodProjectionConeCheck.camera(0,75,1.5);
         set(manager,"view",overview);
         Method shouldSplit=LodManager.class.getDeclaredMethod("shouldSplit",int.class,int.class,int.class,double.class,boolean.class);
         shouldSplit.setAccessible(true);
         require(!overview.visible(0,-65536,16384,131072),"Turn test does not exercise off-screen terrain");
-        require((boolean)shouldSplit.invoke(manager,10,0,-4,49152d,false),"Satellite turn coverage waited for an oversized unseen ancestor");
+        LodTile parent=store.getOrCreate(10,0,-4,1);parent.known=parent.exact=LodMath.CELL_COUNT;
+        require((boolean)shouldSplit.invoke(manager,10,0,-4,49152d,false),"Offscreen tile lost satellite detail");
         require(!(boolean)shouldSplit.invoke(manager,8,0,-16,61440d,false),"Turn preparation split already useful cells");
         set(manager,"view",LodProjectionConeCheck.camera(0,75,16));
-        require(!(boolean)shouldSplit.invoke(manager,10,0,-4,49152d,false),"Deep zoom widened background preparation");
+        require((boolean)shouldSplit.invoke(manager,10,0,-4,49152d,false),"Narrowing the lens coarsened the background");
         System.out.println("PASS: in-range draw cache survives camera changes; travel/CPU/GPU pressure reclaim unused cache; free GPU ranges and active/pending selections remain protected");
     }
 }

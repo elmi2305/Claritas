@@ -16,8 +16,9 @@ public final class LodLoading {
                 && (Config.lodLoadingSpeed==ZOOM_PRIORITY
                     || Config.lodLoadingSpeed==ZOOM_BURST && tier==LodZoomViewTiers.FIRST_TIER);
     }
-    private static boolean rightDown,leftDown;
-    private static boolean f3Held,prefixHeld,rightHeld,leftHeld;
+    static boolean detailColors=Boolean.parseBoolean(System.getProperty("neodymium.lod.detailColors","false"));
+    private static boolean rightDown,leftDown,upDown;
+    private static boolean f3Held,prefixHeld,rightHeld,leftHeld,upHeld;
     public static boolean turbo(){return turbo;}
     public static long frameBudget(long balanced){return turbo?SPEEDUP_FRAME_NANOS:Config.lodLoadingSpeed==0?balanced/2:Config.lodLoadingSpeed==2?balanced*2:balanced;}
     public static long nativeBudget(){return turbo?20_000_000L:LodManager.NATIVE_FRAME_BUDGET_NANOS;}
@@ -45,7 +46,7 @@ public final class LodLoading {
     }
     /** Clear chord state across menus; actions use queued events so quick taps cannot be missed. */
     public static void keyboard(Minecraft mc){
-        if(mc.theWorld==null||mc.currentScreen!=null)f3Held=prefixHeld=rightHeld=leftHeld=rightDown=leftDown=false;
+        if(mc.theWorld==null||mc.currentScreen!=null)f3Held=prefixHeld=rightHeld=leftHeld=upHeld=rightDown=leftDown=upDown=false;
     }
     public static void keyEvent(Minecraft mc,int key,boolean pressed){
         if(mc.theWorld==null||mc.currentScreen!=null){keyboard(mc);return;}
@@ -53,15 +54,21 @@ public final class LodLoading {
         if(key==Config.debugPrefix)prefixHeld=pressed;
         if(key==Keyboard.KEY_RIGHT)rightHeld=pressed;
         if(key==Keyboard.KEY_LEFT)leftHeld=pressed;
+        if(key==Keyboard.KEY_UP)upHeld=pressed;
         boolean prefix=Config.debugPrefix!=-1&&(f3Held||Config.debugPrefix==0||prefixHeld);
-        boolean right=prefix&&rightHeld,left=prefix&&leftHeld;
+        boolean right=prefix&&rightHeld,left=prefix&&leftHeld,up=prefix&&upHeld;
         if(right&&!rightDown){
             setTurbo(!turbo);
             if(mc.thePlayer!=null)mc.thePlayer.sendChatToPlayer(net.minecraft.src.ChatMessageComponent.createFromText(
                     turbo?"Renderer speedup ON (15 FPS): preparing terrain.":"Renderer speedup OFF: normal frame limit restored."));
         }
         if(left&&!leftDown&&mc.renderGlobal!=null)mc.renderGlobal.loadRenderers();
-        rightDown=right;leftDown=left;
+        if(up&&!upDown){
+            detailColors=!detailColors;
+            if(mc.thePlayer!=null)mc.thePlayer.sendChatToPlayer(net.minecraft.src.ChatMessageComponent.createFromText(
+                    detailColors?"LOD colors ON. L0 red, L1 green, L2 blue, L3 pink, L4 yellow, L5 cyan.":"LOD colors OFF."));
+        }
+        rightDown=right;leftDown=left;upDown=up;
     }
     private LodLoading(){}
 }

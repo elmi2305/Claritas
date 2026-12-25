@@ -305,16 +305,12 @@ public final class LodMesher {
         for(int q=0;q<quads;++q){
             int d=directions[q], first=next[d], at=q*quadBytes;
             if(packedMaterials){
-                // The packed shader already supplies opacity separately. Use
-                // the color's spare alpha byte to flag quads that need no
-                // material at the vertex stage (water and local light do).
-                byte deferred = 0;
-                if(DEFER_QUAD_MATERIALS && (data.getInt(at + 20) & (3 << 18)) == 0)
-                    deferred = (byte) 255;
+                // Bit 7 flags deferred material fetch. Water and local light need it at the vertex.
+                boolean deferred = DEFER_QUAD_MATERIALS && (data.getInt(at + 20) & (3 << 18)) == 0;
                 for(int v=0;v<4;++v){
                     int channel = (first+v)*PACKED_VERTEX_BYTES;
                     System.arraycopy(source,at+v*VERTEX_BYTES,sorted,channel,PACKED_VERTEX_BYTES);
-                    if(DEFER_QUAD_MATERIALS)sorted[channel+15]=deferred;
+                    if(deferred)sorted[channel+15]|=0x80;
                 }
                 // Every emitted quad has one auxiliary color and one material word.
                 System.arraycopy(source,at+PACKED_VERTEX_BYTES,sorted,materialStart+(first/4)*QUAD_MATERIAL_BYTES,QUAD_MATERIAL_BYTES);
@@ -333,6 +329,7 @@ public final class LodMesher {
     private float dryVerticalOverlap;
     private float quarterInset;
     private boolean indexed;
+    private int levelBits;
     private int quadVertex;
 
     /**
@@ -538,6 +535,8 @@ public final class LodMesher {
     }
     Result build(Input in,LodTile retryOwner) {
         indexed=in.indexed;quadVertex=0;
+        // Opacity comes from the material. Carry the actual tile level through mixed-level draws.
+        levelBits=in.level<<24;
         buf.clear();
         minY = Integer.MAX_VALUE;
         maxY = Integer.MIN_VALUE;
@@ -697,21 +696,31 @@ public final class LodMesher {
             int x = k & 15, z = k >> 4;
             float x0 = ox + x * c, z0 = oz + z * c;
             top(x0, z0, x0 + c, z0 + c, hi, topColor, topColor, topColor, topColor, 0, LodColors.topIcon(state));
-            bottom(x0, z0, x0 + c, z0 + c, lo, rgba(shadeColor(baseColor, 128)), LodColors.topIcon(base));
+            int underside=LodColors.topColor(base >> 4, base & 15, biome);
+            bottom(x0, z0, x0 + c, z0 + c, lo, rgba(shadeColor(underside, 128)), LodColors.topIcon(base));
+            int foundation=state==base?hi:Math.min(hi,DetachedSurface.foundationTop(surface));
+            int wallColor=LodColors.sideColor(state >> 4, state & 15, biome);
             for (int dir = 0; dir < 4; dir++) {
                 int nx = x + (dir == 0 ? -1 : dir == 1 ? 1 : 0);
                 int nz = z + (dir == 2 ? -1 : dir == 3 ? 1 : 0);
                 // Close the layer at tile boundaries, where the adjacent tile may use a different level.
                 long neighbor = nx < 0 || nx >= CELLS || nz < 0 || nz >= CELLS ? 0 : in.detached[nz * CELLS + nx];
                 int line = dir < 2 ? x : z, pos = dir < 2 ? z : x;
-                int color = rgba(shadeColor(baseColor, dir < 2 ? 153 : 204));
-                int info = LodColors.sideIcon(base) | (dir < 2 ? 1 : 2) << 16;
-                int upper = Math.max(lo, DetachedSurface.top(neighbor));
-                if (upper < hi)
-                    emitSide(dir, line, pos, pos + 1, upper, hi, color, color, 0, info, ox, oz, c);
-                int lower = Math.min(hi, DetachedSurface.bottom(neighbor));
-                if (lo < lower)
-                    emitSide(dir, line, pos, pos + 1, lo, lower, color, color, 0, info, ox, oz, c);
+                // Clip each material band separately. A dark platform must
+                // not supply the tint and texture of every stair above it.
+                for(int start=lo;start<hi;){
+                    boolean foot=start<foundation;
+                    int end=foot?foundation:hi;
+                    int color=rgba(shadeColor(foot?baseColor:wallColor,dir<2?153:204));
+                    int info=LodColors.sideIcon(foot?base:state) | (dir<2?1:2)<<16;
+                    int upper=Math.max(start,DetachedSurface.top(neighbor));
+                    if(upper<end)
+                        emitSideWithBottom(dir,line,pos,pos+1,upper,end,color,color,0,info,ox,oz,c);
+                    int lower=Math.min(end,DetachedSurface.bottom(neighbor));
+                    if(start<lower)
+                        emitSideWithBottom(dir,line,pos,pos+1,start,lower,color,color,0,info,ox,oz,c);
+                    start=end;
+                }
             }
         }
     }
@@ -1062,6 +1071,13 @@ public final class LodMesher {
     private void emitSide(int dir, int line, int from, int to, float bottomI, float top, int rgba, int rgbaBottom, int aux, int info,
                           float ox, float oz, int c) {
         float bottom = bottomI - ((info&(1<<18))!=0?eps:dryVerticalOverlap);
+        emitSideWithBottom(dir,line,from,to,bottom,top,rgba,rgbaBottom,aux,info,ox,oz,c);
+    }
+
+    // Detached walls have an actual underside. A horizontal seam allowance
+    // scaled by cell size can extend them tens of blocks down at coarse LOD.
+    private void emitSideWithBottom(int dir,int line,int from,int to,float bottom,float top,int rgba,int rgbaBottom,
+                                    int aux,int info,float ox,float oz,int c) {
         // At -294912 the original .01 offset rounds straight back
         // onto the masked plane. Account for both the represented
         // coordinate and its size after shader origin subtraction.
@@ -1216,7 +1232,7 @@ public final class LodMesher {
     private void vertex(float x, float y, float z, int rgba, int aux, int info) {
         // Keep corners 0,1,2,5 of the upstream six vertices; preserve its AO diagonal.
         if(indexed){int corner=quadVertex;quadVertex=(quadVertex+1)%6;if(corner==3||corner==4)return;}
-        buf.putFloat(x).putFloat(y).putFloat(z).putInt(rgba).putInt(aux).putInt(info);
+        buf.putFloat(x).putFloat(y).putFloat(z).putInt((rgba&0xffffff)|levelBits).putInt(aux).putInt(info);
     }
 
     private void ensure(int extra) {

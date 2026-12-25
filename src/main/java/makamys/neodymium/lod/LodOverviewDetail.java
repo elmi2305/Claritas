@@ -1,46 +1,40 @@
 package makamys.neodymium.lod;
 
-/** Spend overview detail in screen space; a narrow zoom lens restores the original fine target. */
+/** Ring thresholds are measured in cell widths. No camera orientation enters this policy. */
 final class LodOverviewDetail {
-    static final String POLICY="apparent-altitude-full-world-relief-and-flight-v6";
-    static final int AUTO_DETAIL = 128;
-    private static final int WORLD_OVERVIEW_DETAIL = 64;
-    private static final double RELIEF_BLEND_FROM_PIXELS = .25;
-    private static final double RELIEF_BLEND_TO_PIXELS = .0625;
-    private static final double LOW_ALTITUDE_FULL_WORLD_DETAIL = 128;
-    private static final double FLIGHT_DETAIL_CAP_ZOOM = 4;
-    private static final double FULL_DETAIL_RESTORE_ZOOM = 16;
+    static final String POLICY="radial-distance-v1";
+    // Keep the persisted values of the old satellite control. 224 folds into Ultra.
+    static final int[] PRESETS={0,128,160,192,256,512};
 
-    static double blend(double altitudeGap,double projectionScale){
-        if(!Double.isFinite(altitudeGap)||!Double.isFinite(projectionScale)||altitudeGap<=0||projectionScale<=0)return 0;
-        double apparentAltitude=altitudeGap/Math.max(.25,projectionScale);
-        return smooth(Math.log(apparentAltitude/8192)/Math.log(4));
-    }
-    static double fullWorldAutoCeiling(double reliefPixels, double zoom) {
-        // Leave the typical overview and all manual targets intact. Treat the ultra-wide
-        // view as an overview only until the player starts to magnify its terrain.
-        if (!(reliefPixels >= 0) || !(zoom >= 1)) return AUTO_DETAIL;
-        double negligibleRelief = smooth((RELIEF_BLEND_FROM_PIXELS - reliefPixels)
-                / (RELIEF_BLEND_FROM_PIXELS - RELIEF_BLEND_TO_PIXELS));
-        double wideLens = smooth(2 - zoom);
-        return AUTO_DETAIL + (WORLD_OVERVIEW_DETAIL - AUTO_DETAIL) * negligibleRelief * wideLens;
+    static int satelliteTarget(int setting,int quality){
+        if(setting==0)setting=quality<=32?128:quality<=64?160:quality<=128?192:quality<=256?256:512;
+        return switch(setting){
+            case 128 -> 112;
+            case 160 -> 184;
+            case 192 -> 304;
+            case 256 -> 504;
+            default -> 832;
+        };
     }
 
-    static double quality(double fineQuality, double altitudeGap, double projectionScale, double ceiling) {
-        if (fineQuality <= ceiling) return fineQuality;
-        return fineQuality + (ceiling - fineQuality) * blend(altitudeGap, projectionScale);
+    static double blend(double altitudeGap){
+        return smooth((altitudeGap-8192)/24576);
     }
 
-    /** Reduce low-altitude Full World far demand at wide zoom, then smoothly restore it. */
-    static double fullWorldFlightFarQuality(double quality,double altitudeGap,double zoom) {
-        if(!(quality>0)||!Double.isFinite(altitudeGap)||!Double.isFinite(zoom)||altitudeGap<0||zoom<1)return quality;
-        double lowAltitude=1-smooth((altitudeGap-2048)/6144);
-        double wideLens=1-smooth(zoom-1);
-        double unzoomedQuality=quality*(1-.90*lowAltitude*wideLens);
-        double capBlend=1-smooth((zoom-FLIGHT_DETAIL_CAP_ZOOM)/(FULL_DETAIL_RESTORE_ZOOM-FLIGHT_DETAIL_CAP_ZOOM));
-        double target=Math.min(unzoomedQuality,LOW_ALTITUDE_FULL_WORLD_DETAIL);
-        double lowZoomQuality=unzoomedQuality+(target-unzoomedQuality)*lowAltitude*capBlend;
-        return lowZoomQuality;
+    static double quality(double ground,double altitudeGap,int satellite){
+        return ground+(satellite-ground)*blend(altitudeGap);
+    }
+
+    /** Unzoomed rings (zoom <= 1) are strictly 360-degree radial circles with a grazing taper.
+     * Inside an active optical zoom lens (zoom > 1), magnification scales the radial ring target
+     * and reach linearly without introducing view-angle or perspective-edge distortion. */
+    static double ringQuality(double quality,double vertical,double distance,double zoom){
+        double baseReach=Math.max(2048,vertical*1.25);
+        double base=quality*Math.max(.25,Math.sqrt(baseReach/Math.max(baseReach,distance)));
+        if(!(zoom>1))return base;
+        double zoomedReach=baseReach*zoom;
+        double zoomed=quality*zoom*Math.max(.25,Math.sqrt(zoomedReach/Math.max(zoomedReach,distance)));
+        return Math.max(base,zoomed);
     }
 
     private static double smooth(double fraction) {

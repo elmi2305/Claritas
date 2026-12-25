@@ -130,12 +130,11 @@ public final class LodColors {
                                 float[] d = icons.get(iconId);
                                 c = rgb(d[4], d[5], d[6]);
                             }
-                        } else if (b.blockMaterial != null && b.blockMaterial.materialMapColor != null) {
-                            c = 0xFF000000 | b.blockMaterial.materialMapColor.colorValue;
                         }
                     } catch (Throwable ignored) {
                         // Some blocks don't like being asked for arbitrary metadata; keep the fallback.
                     }
+                    if(iconId==0)c=fallbackColor(b,meta);
                     int tint = tintOf(b, meta, face == 1);
                     // The real renderer multiplies every face by the block's color (grass sides use the overlay instead).
                     if (tint == TINT_NONE) {
@@ -230,6 +229,19 @@ public final class LodColors {
             t.waterAlpha = 0.7f;
         }
         return t;
+    }
+
+    // Custom renderers may expose no usable atlas sprite. BTW can supply
+    // different map colors for each metadata value of the same material.
+    static int fallbackColor(Block block,int meta){
+        MapColor map=null;
+        try {
+            map=block.getMapColor(meta);
+        } catch (RuntimeException ignored) {
+            // A mod may only implement part of its metadata range.
+        }
+        if(map==null&&block.blockMaterial!=null)map=block.blockMaterial.materialMapColor;
+        return map==null||map==MapColor.airColor?UNKNOWN:0xff000000|map.colorValue;
     }
 
     private static int tintOf(Block b, int meta, boolean side) {

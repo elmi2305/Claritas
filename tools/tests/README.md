@@ -1,5 +1,27 @@
 # Renderer checks
 
+For Zoom Priority, replay a fixed heading across the predictor cutoff and back.
+Keep detail colors on for both runs. The pixel check maps the previous frame's
+finest terrain into the new projection and reports the fraction that lost L0.
+Expect small differences at silhouettes from pixel rounding.
+
+```powershell
+python tools/tests/zoom-wheel.py run/benchmarks/<control> run/benchmarks/<candidate>
+```
+
+Compile `LodOceanCapCheck` together with `LodMeshHeightSnapshotCheck` to check
+floating roof and foundation materials, open air beneath the structure, and
+the water below. `CacheRoundTripCheck` checks refresh of older sky samples.
+
+For detail rings, compile `LodOverviewDetailCheck.java` and `LodCoverageSelectionCheck.java`
+alongside `LodProjectionConeCheck.java`. They exercise radial splits at fixed positions,
+the unzoomed seed bound, satellite preset migration and the HUD color lookup.
+For an orbital replay, use the disposable Full World fixture at Y20,000,000 with
+`-VisualOnly -VisualSingleView -VisualStartupCaptures -IndexSavedRegions -DirectIndexedSeeds`.
+The `overview-before-L*` images show coverage as each new layer is admitted.
+Use `-ValidationTurns` to compare `leavesPerLevel` and camera positions after rotation.
+The subset of those leaves inside the viewport can change.
+
 `WorldCurvatureCheck.java` verifies that terrain height follows the local sphere
 normal at multiple strengths and altitudes, and that distant terrain does not
 fold over the front of the globe. Run it against the current runtime classpath.

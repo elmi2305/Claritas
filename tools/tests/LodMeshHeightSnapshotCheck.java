@@ -58,8 +58,8 @@ public class LodMeshHeightSnapshotCheck {
         for(int i=0;i<count;++i){
             int original=i*24, vertex=i*16, material=positions+(i/4)*8;
             byte expectedAlpha=interleaved.data[original+15];
-            if(LodMesher.DEFER_QUAD_MATERIALS)
-                expectedAlpha=(interleaved.data[original+22] & 0x0c)==0 ? (byte)255 : 0;
+            if(LodMesher.DEFER_QUAD_MATERIALS && (interleaved.data[original+22] & 0x0c)==0)
+                expectedAlpha|=0x80;
             if(!Arrays.equals(interleaved.data,original,original+15,packed.data,vertex,vertex+15)
                     ||packed.data[vertex+15]!=expectedAlpha
                     ||!Arrays.equals(interleaved.data,original+16,original+24,packed.data,material,material+8))
@@ -128,6 +128,8 @@ public class LodMeshHeightSnapshotCheck {
             }
             for(LodTile changed:store.tiles.valueCollection())Arrays.fill(changed.height,(short)random.nextInt(320));
             LodMesher.Result first=a.build(original),second=b.build(cached);same(first,second);bytes+=first.data.length;
+            for(int v=0;v<second.vertexCount;++v)
+                if(second.data[v*LodMesher.VERTEX_BYTES+15]!=level)throw new AssertionError("Wrong vertex level at L"+level);
             if(packed!=null){samePacked(second,b.build(packed));packedVertices+=second.vertexCount;}
         }
         // Absent detached storage must produce identical actual mesh bytes to a

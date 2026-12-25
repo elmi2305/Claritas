@@ -53,11 +53,13 @@ public final class LodManager {
     private boolean selectionDirty=true,horizonNeedsRetry;
     private long selectionNativeChangesRetained,selectionPolicyCancellations,selectionProofWaitFrames;
     private boolean refinementFrontierPending;
+    private int overviewLevel;
     private int zoomDetailLimit=LodZoomViewTiers.FIRST_TIER,selectedZoomDetailLimit=LodZoomViewTiers.FIRST_TIER;
     private static final boolean HALF_TERRAIN_ZOOM=Boolean.getBoolean("neodymium.lod.benchmarkHalfTerrainZoom");
     private final LodZoomViewTiers zoomViewTiers = new LodZoomViewTiers();
     private long zoomViewRestarts, zoomViewRestores;
     private boolean recoveringZoomDirection;
+    private double lastRequestedZoom = 1;
     private boolean selectedZoomDetailCapped,selectedZoomed;
     private static final int MAX_PENDING_ZOOM_GROUPS = 16;
     private static final int MAX_LOCAL_ZOOM_BRANCHES = 4;
@@ -149,6 +151,13 @@ public final class LodManager {
         return m.extraAimWork||m.aimWaves.feedingBelt(now)||m.aimWaves.pressingCold()&&now<m.aimWorkUntil-4_500_000_000L;
     }
     static boolean isLoadingCoverage(){return instance!=null&&instance.loadingCoverage;}
+    static boolean boostingZoom(){
+        LodManager m=instance;
+        return m!=null&&!m.loadingCoverage&&m.selectedZoomed&&m.zoomRefinementPending()
+                &&Config.lodLoadingSpeed>=LodLoading.ZOOM_BURST;
+    }
+    static boolean refiningOverview(){return instance!=null&&instance.overviewLevel>0&&!instance.selectedZoomed;}
+    public static int overviewStage(){return instance==null?0:instance.overviewLevel;}
     static boolean packSurvey(){
         LodManager m=instance;
         return m!=null&&m.aimPlan!=null&&m.aimPlan.fan!=null
@@ -195,21 +204,34 @@ public final class LodManager {
     }
 
     private void resetAim(){
+        panSurfaces.clear();
+        resetPrediction();
+    }
+
+    private void resetPrediction(){
         aimPredictor.update(null,0);
         aimWaves.reset(null,0);
         heldAim=null;returnBranches=null;recentAims.clear();
-        panSurfaces.clear();
         dropAim();
     }
 
-    private void prepareAim(double x,double y,double z){
+    private void prepareAim(double x,double y,double z,boolean wheel){
         if(Config.lodLoadingSpeed!=LodLoading.ZOOM_PRIORITY || loadingCoverage || awaitingJumpSelection
                 || !radialSeedCoverage() || y>320
-                || LodZoom.selected()<16 || LodLoading.turbo()){
+                || LodLoading.turbo()){
             resetAim();return;
         }
         long start=System.nanoTime();
         LodHorizonFocus.Aim next=view.aim(x,y,z,LodZoom.selected());
+        boolean waves=LodSurfaceSurvey.waves();
+        boolean continuous=panSurfaces.observe(waves&&LodZoom.requested()>1&&!retainedCachePressure()?next:null);
+        if(wheel&&continuous)panSurfaces.capture(aimPlan,drawTileKeys,visible);
+        // Below 16x stop prediction, but keep revalidating the visible meshes
+        // from the last wheel stop against the ordinary draw selection.
+        if(LodZoom.selected()<16){
+            resetPrediction();
+            return;
+        }
         boolean full=next!=null&&LodZoom.requested()==next.zoom()&&LodZoom.magnification()==next.zoom();
         if(heldAim!=null&&(!full||!heldAim.matches(next))){
             // This list is still the previous frame's actual visible set.
@@ -217,10 +239,8 @@ public final class LodManager {
             heldAim=null;
         }
         boolean survey=LodSurfaceSurvey.active();
-        boolean waves=LodSurfaceSurvey.waves();
-        boolean continuous=panSurfaces.observe(waves&&full&&!retainedCachePressure()?next:null);
         if(aimPredictor.update(next,start)){
-            if(continuous)panSurfaces.capture(aimPlan,drawTileKeys,visible);
+            if(!wheel&&continuous&&full)panSurfaces.capture(aimPlan,drawTileKeys,visible);
             dropAim();
             if(survey)LodSurfaceSurvey.reset();
             if(waves)aimWaves.reset(next,start);
@@ -460,7 +480,7 @@ public final class LodManager {
     /** Existing fully refined geometry remains ready during maintenance for the same demand.
      * Pose/lens, native ownership, newly required water meshes and lost occluders must publish first. */
     private boolean hasUnpublishedDemand(){
-        return loadingCoverage||selectedLoadingCoverage!=loadingCoverage||refinementFrontierPending||zoomRefinementPending()
+        return loadingCoverage||selectedLoadingCoverage!=loadingCoverage||overviewLevel>0&&!selectedZoomed||refinementFrontierPending||zoomRefinementPending()
                 ||lastSelectMs==0||selectedGlobeHorizon!=globeHorizon||selectedGlobeDetailTier!=globeDetailTier
                 ||selectedViewRevision!=view.revision()&&!globeSelectionStillMatches()
                 ||camX!=lastSelectX||camY!=lastSelectY||camZ!=lastSelectZ
@@ -512,7 +532,7 @@ public final class LodManager {
         s.put("nativeWaterFloorPolicy","physical-bed-translucency-v3");
         if(m!=null)s.put("partialParentDraws",m.gpu.partialParentDraws);
         if(m!=null)s.put("cutRimQuads",m.gpu.cutRimQuads);
-        s.put("horizonDetailMinQuality",64);s.put("horizonDetailBlendPixels",new int[]{2,8});
+        s.put("detailMetric","radial-range");
         if(m!=null){s.put("surfaceNearFirst",m.surfaceNearFirst());s.put("nearPriorityRadius",m.surfaceNearFirst()?2048:384);}
         if(m!=null){s.put("gpuPages",m.gpu.pageCount());s.put("gpuPageHeadroomDeferrals",m.gpu.pageHeadroomDeferrals);s.put("gpuPageMoves",m.gpu.pageMoves);s.put("gpuPageMoveBytes",m.gpu.pageMoveBytes);s.put("gpuPageMoveFailures",m.gpu.pageMoveFailures);s.put("gpuPagesReleased",m.gpu.pagesReleased);}
         if(m!=null){s.put("originGroupBuilds",m.gpu.originGroupBuilds);s.put("originGroupReuses",m.gpu.originGroupReuses);s.put("originMapLookups",m.gpu.originMapLookups);}
@@ -565,9 +585,10 @@ public final class LodManager {
             s.put("worldLinearFogStrength",m.loadingFog.fullWorldLinearStrength(Config.lodLoadingFog,LodSettings.radius()));
             s.put("worldClientSampleMarkers",m.clientSamples.size());
         }
-        s.put("qualityVersion",m!=null&&m.flatProfile!=null?"blocky-flat-projection-v5":"blocky-projected-horizon-v6");s.put("lodQuality",Config.lodQuality);
+        s.put("qualityVersion",m!=null&&m.flatProfile!=null?"blocky-flat-projection-v5":"blocky-radial-v1");s.put("lodQuality",Config.lodQuality);
         s.put("overviewDetailPolicy",LodOverviewDetail.POLICY);
         s.put("satelliteDetail",Config.lodSatelliteDetail);
+        if(m!=null)s.put("overviewLevel",m.overviewLevel);
         s.put("projectionErrorBoundVersion",LodView.ERROR_BOUND_VERSION);
         s.put("coarseSampling","nested-representatives-v1");
         s.put("viewDemandVersion",LodView.DEMAND_VERSION);
@@ -576,12 +597,12 @@ public final class LodManager {
         s.put("isolatedRawMismatches",LodGenerator.isolatedRawMismatches.get());
         s.put("cpuDensityFieldsPrepared",LodDensityNoise.preparedFields());
         if(m!=null){s.put("densityWorkerLimit",LodGenerator.sparseLimit(m));s.put("generationQueueLimit",m.generationQueueLimit());}
-        if(m!=null){s.put("overviewDetailBlend",m.flatProfile==null?LodOverviewDetail.blend(m.altitudeGap(),m.view.scale()):0);
-            s.put("farSelectionPixelTarget",m.selectionFarQuality>0?LodView.REFERENCE_FOCAL/m.selectionFarQuality:0);
+        if(m!=null){s.put("overviewDetailBlend",m.flatProfile==null?LodOverviewDetail.blend(m.altitudeGap()):0);
+            s.put("farSelectionPixelTarget",m.selectionFarQuality>0?LodView.REFERENCE_FOCAL*m.view.scale()/m.selectionFarQuality:0);
             if (LodSettings.fullWorld()) {
                 double relief = m.overviewReliefBound();
                 s.put("overviewReliefBoundPixels",Double.isFinite(relief)?relief:null);
-                s.put("overviewDetailCeiling",m.overviewDetailCeiling());
+                s.put("satelliteRingTarget",LodOverviewDetail.satelliteTarget(Config.lodSatelliteDetail,Config.lodQuality));
             }
         }
         s.put("occlusionRefinementPolicy","whole-world-envelope-all-directions-v2");
@@ -597,7 +618,6 @@ public final class LodManager {
         s.put("retainedCachePolicy","range-and-pressure-v1");
         if(m!=null){s.put("retainedCacheTileLimit",m.retainedCacheTileLimit);s.put("evictedTiles",m.evictedTiles);s.put("evictedPreviouslyDrawnTiles",m.evictedPreviouslyDrawnTiles);}
         s.put("initialCoverageCellPixels",COVERAGE_TARGET_CELL_PIXELS);
-        s.put("turnPreparationCellPixels",TURN_PREPARATION_CELL_PIXELS);
         if(m!=null)s.put("radialSeedCoverage",m.radialSeedCoverage());
         if(m!=null){s.put("loadingCoveragePending",m.loadingCoverage);s.put("loadingCoveragePublished",m.selectedLoadingCoverage);s.put("initialCoverageSeconds",m.initialCoverageSeconds);}
         if(m!=null){int detailed=0;for(LodTile t:m.drawTiles)if(t.vegetation!=null)++detailed;s.put("detailedTreeTiles",detailed);}
@@ -950,7 +970,6 @@ public final class LodManager {
     private List<LodTile> loadingPreviewWork=new ArrayList<>();
     private List<LodTile> meshScanPreviews;
     private static final int COVERAGE_TARGET_CELL_PIXELS=8;
-    private static final int TURN_PREPARATION_CELL_PIXELS=8;
     private static final int RETAINED_CELL_PIXELS=16;
     private static final int RETAINED_PARTIAL_CELL_PIXELS=18;
     private static final boolean FINISH_COARSE_REFINEMENT=Boolean.getBoolean("neodymium.lod.finishCoarseRefinement");
@@ -1202,6 +1221,7 @@ public final class LodManager {
             instance.observedLodDistance=Config.lodDistance;
             instance.selectionBuild=null;instance.lastSelectMs=0;instance.maskRevision=Long.MIN_VALUE;instance.splitTiles.clear();instance.blockedRefinement.clear();
             instance.resetAim();
+            instance.beginOverview();
         }
     }
 
@@ -1818,7 +1838,7 @@ public final class LodManager {
         submitIO(0, () -> {
             List<LodRegionIO.TileData> data;
             try {
-                data = LodRegionIO.read(dir, r.level, r.rx, r.rz);
+                data = LodRegionIO.read(dir, r.level, r.rx, r.rz, saveDir!=null);
             } catch (Exception e) {
                 System.out.println("[Neodymium LOD] Failed to read " + LodRegionIO.fileFor(dir, r.level, r.rx, r.rz) + ": " + e);
                 data = Collections.emptyList();
@@ -2047,6 +2067,7 @@ public final class LodManager {
         processDirtyClientChunks(workStart + Math.max(0,workLimit(3_000_000L)-frameWorkNanos));
 
         generationHeight=altitudeGap();
+        if(generationHeight<8192 || loadingCoverage)overviewLevel=0;
         double movedX=Math.abs(camX-lastSelectX),movedY=Math.abs(camY-lastSelectY),movedZ=Math.abs(camZ-lastSelectZ);
         boolean moved = Double.isNaN(lastSelectX) || movedX>24 || movedZ>24 || movedY>8;
         double zoom=LodZoom.magnification();
@@ -2159,17 +2180,11 @@ public final class LodManager {
         selectionQuality=Config.lodQuality*distanceDetailScale();
         double q=Math.max(0,Math.min(1,(Config.lodQuality-32)/480d));
         nearOne=288+224*q;nearTwo=nearOne+96+160*q;nearFour=nearTwo+128+128*q;
-        selectionFarQuality=Config.lodQuality<=128?selectionQuality:
-                Math.max(128*distanceDetailScale(),Math.min(selectionQuality,128+Math.sqrt(Math.max(0,selectionQuality-128))*8));
-        if(flatProfile==null){
-            double scale=radialSeedCoverage()?view.scale()/LodZoomViewTiers.refinement(view.magnification(),terrainZoomTarget(view),zoomDetailLimit):view.scale();
-            selectionFarQuality=LodOverviewDetail.quality(selectionFarQuality,altitudeGap(),scale,overviewDetailCeiling());
-        }
+        selectionFarQuality=flatProfile!=null?selectionQuality:LodOverviewDetail.quality(
+                selectionQuality,altitudeGap(),LodOverviewDetail.satelliteTarget(Config.lodSatelliteDetail,Config.lodQuality));
         double zoom=LodZoom.magnification();
         if(!radialSeedCoverage()&&(flatProfile!=null||(zoom>1.05&&!LodLoadingPriority.lowAltitudeZoom(altitudeGap(),zoom))||selectionFarQuality<=64))loadingCoverage=false;
         if(loadingCoverage)selectionFarQuality=LOADING_COVERAGE_QUALITY;
-        if(LodSettings.fullWorld()&&!loadingCoverage)
-            selectionFarQuality=LodOverviewDetail.fullWorldFlightFarQuality(selectionFarQuality,altitudeGap(),zoom);
     }
 
     /** Arc length to the horizon of the tallest supported terrain shell. */
@@ -2198,12 +2213,6 @@ public final class LodManager {
         return view.reliefDisplacementBound(nearestHeight);
     }
 
-    private double overviewDetailCeiling() {
-        if (Config.lodSatelliteDetail > 0) return Config.lodSatelliteDetail;
-        return LodSettings.fullWorld()
-                ? LodOverviewDetail.fullWorldAutoCeiling(overviewReliefBound(), view.magnification())
-                : LodOverviewDetail.AUTO_DETAIL;
-    }
     private void select(long now) {
         retainedDetailStamp=++retainedDetailSequence;
         loadingMeshTiles=new LodLongSet();loadingPreviewWork=new ArrayList<>();
@@ -2336,6 +2345,8 @@ public final class LodManager {
         int timelineSlices;
         final boolean coveragePass=loadingCoverage;
         final boolean radialCoverage=coveragePass&&radialSeedCoverage();
+        final int stage=coveragePass||view.magnification()>1.05?0:overviewLevel;
+        boolean heldForOverview;
         final double x=camX,y=camY,z=camZ,radius=Config.lodDistance*16d;
         final double globe = globeHorizon;
         final int globeTier = globeDetailTier;
@@ -2348,7 +2359,7 @@ public final class LodManager {
         final double zoomTarget=terrainZoomTarget(lens);
         final boolean moreZoomDetail=!coveragePass&&radialSeedCoverage()&&zoomTarget>zoomLimit;
         final double zoomRefinement=coveragePass||!radialSeedCoverage()?1:LodZoomViewTiers.refinement(lens.magnification(),zoomTarget,zoomLimit);
-        final boolean prepareZoomGroups = moreZoomDetail && coverage >= radius
+        final boolean prepareZoomGroups = stage==0 && moreZoomDetail && coverage >= radius
                 && x == lastSelectX && y == lastSelectY && z == lastSelectZ;
         final boolean prepareLocalBranches = LOCAL_ZOOM_BRANCHES && prepareZoomGroups && zoomTarget > zoomLimit * 2;
         LodZoomTierReadiness tierReadiness;
@@ -2391,6 +2402,7 @@ public final class LodManager {
         final int top,size,minTx,maxTx,minTz,maxTz;
         final long[] stack=new long[128];
         final boolean[] previewAncestor=new boolean[128];
+        final byte[] readyDepth=new byte[128];
         int stackSize,phase,cursor;
         LodIncrementalSort<TileDemand> distanceSort,workSort;
         LodDrawSelection<LodTile> drawBuild;
@@ -2407,17 +2419,29 @@ public final class LodManager {
             if(aim!=null)for(LodTile t:aim.work)regions.add(regionKeyOf(t.level,t.tx,t.tz));
             minTx=LodWorldBounds.firstRoot(x,radius,size);maxTx=LodWorldBounds.lastRoot(x,radius,size);
             minTz=LodWorldBounds.firstRoot(z,radius,size);maxTz=LodWorldBounds.lastRoot(z,radius,size);
-            for(int tx=maxTx;tx>=minTx;--tx)for(int tz=maxTz;tz>=minTz;--tz)stack[stackSize++]=tileKey(top,tx,tz);
+            for(int tx=maxTx;tx>=minTx;--tx)for(int tz=maxTz;tz>=minTz;--tz){readyDepth[stackSize]=-1;stack[stackSize++]=tileKey(top,tx,tz);}
         }
-        void visitOne(long key,boolean hasPreview,long now){
+        void visitOne(long key,boolean hasPreview,int parentDepth,long now){
             int level=keyLevel(key),tx=keyX(key),tz=keyZ(key),span=tileSizeBlocks(level);
             double distance=distanceToTile(tx,tz,span);
             if(distance>radius)return;
-            if(shouldSplit(level,tx,tz,distance,coveragePass,zoomRefinement)){
-                LodTile parent=hasPreview?null:store.tiles.get(key);
-                if(loadingPreview(parent)){previews.add(key);hasPreview=true;}
+            LodTile existing=store.tiles.get(key);
+            int depth=existing!=null&&coverageMeshReady(existing)?0:parentDepth;
+            boolean split=shouldSplit(level,tx,tz,distance,coveragePass,zoomRefinement,depth);
+            if(split && stage>0 && level<=stage
+                    && lens.retainedCellPixels(level,Math.hypot(distance,altitudeGap()))<=COVERAGE_TARGET_CELL_PIXELS){
+                // Finish the current world-wide layer before spending its samples
+                // on a smaller footprint. Never coarsen the initial radial seed.
+                heldForOverview=true;
+                splits.remove(key);
+                split=false;
+            }
+            if(split){
+                LodTile parent=hasPreview?null:existing;
+                if(loadingPreview(parent)||parentDepth>=2&&depth==0&&existing!=null){previews.add(key);hasPreview=true;}
+                byte childDepth=depth<0?(byte)-1:(byte)Math.min(4,depth+1);
                 for(int a=1;a>=0;--a)for(int b=1;b>=0;--b){
-                    previewAncestor[stackSize]=hasPreview;stack[stackSize++]=tileKey(level-1,tx*2+a,tz*2+b);
+                    previewAncestor[stackSize]=hasPreview;readyDepth[stackSize]=childDepth;stack[stackSize++]=tileKey(level-1,tx*2+a,tz*2+b);
                 }
                 return;
             }
@@ -2501,15 +2525,12 @@ public final class LodManager {
             int span = tileSizeBlocks(parent.level);
             double dx = parent.tx * (double) span - x, dz = parent.tz * (double) span - z;
             if (skyline.matches(x, y, z) && skyline.hidden(dx + x, dz + z, span, 0, 320)) return false;
-            double nextRefinement = LodZoomViewTiers.refinement(lens.magnification(), zoomTarget, tier * 2);
-            double vertical = altitudeGap();
-            double detail = farQuality;
-            if (vertical <= 2048 && distance > 2048) {
-                detail = LodLoadingPriority.horizonQuality(detail, lens.verticalSpanPixels(dx, dz, span, y) / nextRefinement,
-                        distance, vertical);
-            }
-            double pixels = lens.horizontalPixelsPerBlock(dx, dz, span, y, Math.hypot(distance, vertical));
-            return pixels * detail * (1 << parent.level) > LodView.REFERENCE_FOCAL * nextRefinement;
+            double vertical=altitudeGap();
+            double nextZoom=Math.min(zoomTarget,tier*2);
+            double range=Math.hypot(distance,vertical);
+            if(lens.valid()&&lens.retainedCellPixels(parent.level,range)*nextZoom<=1.75)return false;
+            double quality=LodOverviewDetail.ringQuality(farQuality,vertical,distance,nextZoom);
+            return range<quality*(1<<parent.level);
         }
 
         LodTile[] prepareZoomChildren(LodTile parent, long now, boolean local) {
@@ -2626,7 +2647,7 @@ public final class LodManager {
                 for(LodTile t:aim.work){
                     // Do not split for a pending child. Pin only complete, current
                     // meshes, then let the normal 4x4 fallback mask own every gap.
-                    if(!coverageMeshReady(t) || t.meshedVersion!=t.meshInputVersion)continue;
+                    if(!coverageMeshReady(t) || t.meshedVersion!=t.meshInputVersion || !withinRings(t))continue;
                     t.drawBuildMeshStamp=coverageStamp;
                     for(int l=t.level+1;l<=top;++l){
                         int shift=l-t.level;
@@ -2642,7 +2663,7 @@ public final class LodManager {
                     return (zoomGroupChildren.isEmpty() || !zoomGroupChildren.contains(key)) && splits.contains(key)
                             || !zoomGroupParents.isEmpty() && drawZoomGroup(key)
                             || aimSplits!=null&&aimSplits.contains(key)
-                            || priorBranches!=null&&priorBranches.contains(key);
+                            || priorBranches!=null&&priorBranches.contains(key)&&wantsRingSplit(level,tx,tz);
                 }
                 public void replaced(LodTile tile){
                     // LodDrawSelection only calls this after all four quadrants
@@ -2682,7 +2703,7 @@ public final class LodManager {
             long now=System.currentTimeMillis();
             while(System.nanoTime()<deadline){
                 if(phase==0){
-                    if(stackSize>0){int at=--stackSize;visitOne(stack[at],previewAncestor[at],now);continue;}
+                    if(stackSize>0){int at=--stackSize;visitOne(stack[at],previewAncestor[at],readyDepth[at],now);continue;}
                     distanceSort=new LodIncrementalSort<>(demands,(a,b)->Double.compare(a.distance,b.distance));phase=1;
                 }else if(phase==1){
                     if(!distanceSort.step(deadline))return;phase=2;cursor=0;
@@ -2815,16 +2836,18 @@ public final class LodManager {
                 boolean coverageComplete=loadingCoverage&&build.coveragePass
                         &&oldX==build.x&&oldY==build.y&&oldZ==build.z;
                 boolean anyVisible=false;
-                boolean advanceZoom=build.moreZoomDetail&&build.zoomLimit==zoomDetailLimit&&!loadingCoverage
+                boolean advanceZoom=build.stage==0&&build.moreZoomDetail&&build.zoomLimit==zoomDetailLimit&&!loadingCoverage
                         &&build.viewRevision==oldView.revision();
                 LodZoomTierReadiness tierReadiness = build.tierReadiness;
                 zoomReadinessSkippedDemands += build.skippedReadinessDemands;
                 boolean earlyAdvance = advanceZoom && tierReadiness != null && !tierReadiness.complete()
                         && oldX == build.x && oldY == build.y && oldZ == build.z && tierReadiness.canAdvance();
                 if (tierReadiness != null) advanceZoom &= tierReadiness.complete() || earlyAdvance;
-                boolean globeReady = build.globe > 0 && !build.frontierPending;
+                boolean globeReady = build.stage==0 && build.globe > 0 && !refinementFrontierPending;
+                boolean layerReady=build.stage>0 && !refinementFrontierPending && build.drawBuild.coverage>=build.radius;
                 for(TileDemand demand:build.demands){
                     LodTile tile=demand.tile;tile.selectionDistance=demand.distance;tile.workPriority=demand.priority;tile.focus=demand.focus;
+                    if(layerReady&&!build.tierReady(tile))layerReady=false;
                     if (globeReady && Double.isFinite(demand.priority) && !build.covered(tile)
                             && (!coverageMeshReady(tile) || tile.gpuVertexCount > 0 && !build.drawKeys.contains(tile.key))) {
                         globeReady = false;
@@ -2895,6 +2918,10 @@ public final class LodManager {
                 selectedZoomDetailLimit=build.zoomLimit;
                 selectedZoomDetailCapped=build.moreZoomDetail;
                 selectedZoomed=build.lens.magnification()>1.05;
+                if(layerReady && overviewLevel==build.stage){
+                    overviewLevel=build.heldForOverview?build.stage-1:0;
+                    selectionDirty=true;
+                }
                 if (advanceZoom) {
                     if (earlyAdvance) {
                         ++earlyZoomAdvances;
@@ -2922,10 +2949,20 @@ public final class LodManager {
 
     private void completeLoadingCoverage(){
         loadingCoverage=false;selectionDirty=true;
+        beginOverview();
         if(initialCoverageSeconds<0){
             initialCoverageSeconds=(System.nanoTime()-createdNanos)/1e9;
             String area=radialSeedCoverage()?"radial":"visible";
             System.out.println("[Neodymium LOD] Initial useful "+area+" coverage prepared in "+initialCoverageSeconds+" seconds; final refinement continues.");
+        }
+    }
+
+    private void beginOverview(){
+        overviewLevel=0;
+        if(loadingCoverage||altitudeGap()<8192||!radialSeedCoverage())return;
+        for(int level=MAX_LEVEL;level>1;--level)if(statLeavesPerLevel[level]>0){
+            overviewLevel=level-1;
+            break;
         }
     }
 
@@ -2977,7 +3014,7 @@ public final class LodManager {
                     if(t==null||t.meshedVersion!=t.meshInputVersion||t.dataVersion!=t.meshedSourceVersion
                             ||t.gpuAnchorX!=anchorX||t.gpuAnchorZ!=anchorZ)continue;
                 }
-                if(t.level!=level||keys.contains(t.key)||t.gpuVertexCount<=0
+                if(t.level!=level||keys.contains(t.key)||t.gpuVertexCount<=0||!withinRings(t,i<targets?0:panSurfaces.wheelZoom())
                         ||!coverageMeshReady(t)||t.meshInputVersion!=t.meshedVersion
                         &&!((i<targets||drawTileKeys.contains(t.key))&&t.canRetainPatch(anchorX,anchorZ)
                             ||drawTileKeys.contains(t.key)&&t.handoffSupport(anchorX,anchorZ,now))
@@ -3073,7 +3110,7 @@ public final class LodManager {
     }
 
     private void publishIfDue(long grace){
-        if(surfaceDirty&&surfaceBase!=null&&LodSurfaceSurvey.waves()&&aimPlan!=null
+        if(surfaceDirty&&surfaceBase!=null&&LodSurfaceSurvey.waves()&&(aimPlan!=null||panSurfaces.size()>0)
                 &&!loadingCoverage&&!awaitingJumpSelection&&frameWorkNanos<workLimit(3_000_000L)
                 &&System.nanoTime()-surfaceAfter>=grace&&!retainedCachePressure()){
             long begin=System.nanoTime();
@@ -3338,15 +3375,13 @@ public final class LodManager {
         return shouldSplit(level,tx,tz,distance,coveragePass,1);
     }
     private boolean shouldSplit(int level,int tx,int tz,double distance,boolean coveragePass,double zoomRefinement) {
+        return shouldSplit(level,tx,tz,distance,coveragePass,zoomRefinement,1);
+    }
+    private boolean shouldSplit(int level,int tx,int tz,double distance,boolean coveragePass,double zoomRefinement,int readyDepth) {
         if(level==0)return false;
         int size=tileSizeBlocks(level);
-        double dx=Math.max(0,Math.max(tx*(double)size-camX,camX-(tx+1d)*size));
-        double dz=Math.max(0,Math.max(tz*(double)size-camZ,camZ-(tz+1d)*size));
-        double edge=Math.max(dx,dz);
-        // Quality buys nearby geometry first. Separate one-, two- and four-block
-        // stages keep the first reduction away from the native handoff.
         double vertical=altitudeGap();
-        double bandDistance=Math.sqrt(edge*edge+vertical*vertical);
+        double range=Math.hypot(distance,vertical);
         long key=tileKey(level,tx,tz);
         boolean flatDetail=flatProfile!=null && flatDetailTiles.contains(key);
         if(flatProfile!=null){
@@ -3358,12 +3393,9 @@ public final class LodManager {
             // the draw traversal so it can reach the prepared descendants.
             if(level>FlatLodProfile.MAX_DETAIL_LEVEL){splitTiles.add(key);return true;}
         }
-        boolean near=bandDistance<nearOne || level>1&&bandDistance<nearTwo || level>2&&bandDistance<nearFour;
-        double range=Math.hypot(distance,vertical);
+        boolean near=range<nearOne || level>1&&range<nearTwo || level>2&&range<nearFour;
         if(coveragePass&&radialSeedCoverage()){
-            // Seed a useful unzoomed surface everywhere before spending work on
-            // the current view. A turn or optical zoom has no effect on this tier.
-            boolean split=splitRadialCoverage(level,bandDistance,range);
+            boolean split=range<128||view.retainedCellPixels(level,range)>COVERAGE_TARGET_CELL_PIXELS;
             blockedRefinement.remove(key);
             LodTile parent=store.tiles.get(key);
             if(parent!=null){
@@ -3374,54 +3406,30 @@ public final class LodManager {
             if(split)splitTiles.add(key);else splitTiles.remove(key);
             return split;
         }
-        // A dead band retains the selected level under small camera movements. Height is
-        // measured against a stable world envelope, not a changing provisional mesh.
-        // Higher presets extend fine cells, rather than multiplying every far
-        // threshold by the same large factor. Distant quality still progresses.
-        boolean inView=globeHorizon>0 ? distance<=globeHorizon : view.visible(tx*(double)size-camX,tz*(double)size-camZ,size,camY);
-        // Opaque ray coverage is independent of camera direction. Keep the full
-        // world envelope conservative, including when suppressing background work.
-        boolean hidden=horizon.matches(camX,camY,camZ)&&horizon.hidden(tx*(double)size,tz*(double)size,size,0,320);
-        if(hidden){splitTiles.remove(key);return false;}
-        double detail=flatDetail?Math.max(selectionFarQuality,selectionQuality*2):selectionFarQuality;
-        if (globeHorizon > 0 && inView) detail *= globeDetailTier;
-        if(inView&&!flatDetail&&!coveragePass&&distance>2048){
-            double horizonPixels=vertical<=2048
-                    ? view.verticalSpanPixels(tx*(double)size-camX,tz*(double)size-camZ,size,camY)/zoomRefinement
-                    : 0;
-            detail=LodLoadingPriority.horizonQuality(detail,horizonPixels,distance,vertical,view.magnification());
+        // Visibility can order jobs and cull draws, but cannot move a detail boundary.
+        if(horizon.matches(camX,camY,camZ)&&horizon.hidden(tx*(double)size,tz*(double)size,size,0,320)){
+            splitTiles.remove(key);return false;
         }
-        if(!inView)detail=Math.min(32,detail*.25);
         boolean alreadySplit=splitTiles.contains(key);
-        double threshold=detail*(1<<level)*(alreadySplit?1.10:1.0);
-        double projectedRange=inView&&globeHorizon==0?LodView.REFERENCE_FOCAL*zoomRefinement/Math.max(1e-12,
-                view.horizontalPixelsPerBlock(tx*(double)size-camX,tz*(double)size-camZ,size,camY,range)):range;
+        double zoom=coveragePass?1:view.magnification()/zoomRefinement;
+        boolean inZoomLens=!coveragePass&&zoom>1.05&&globeHorizon==0
+                &&view.visible(tx*(double)size-camX,tz*(double)size-camZ,size,camY);
+        double activeZoom=inZoomLens?zoom:1;
+        double detail=flatDetail?selectionQuality*2*activeZoom:ringQuality(distance,vertical,activeZoom);
+        boolean split=near || range<detail*(1<<level);
+        if(split&&!near&&inZoomLens&&!flatDetail&&view.valid()
+                &&view.retainedCellPixels(level,range)*activeZoom<=1.75){
+            // Stop splitting subpixel zoomed cells without ever coarsening below the 1x ring.
+            split=range<ringQuality(distance,vertical,1)*(1<<level);
+        }
         LodTile parent=store.tiles.get(key);
         if(parent!=null){
-            // Reuse selection's projection: an old satellite cell must not become
-            // a screen-filling slab after descent/zoom or hide ready descendants.
-            // Unvisited cached descendants are finer than the selected ancestor.
             parent.retainedDetailStamp=retainedDetailStamp;
-            // Guard coarse geometry after physical approach. Turning or changing
-            // the lens alone leaves previously drawable terrain eligible.
             parent.retainedDetailAllowed=retainParent(parent,range);
-            // First-use coverage remains stricter: exact terrain outside the
-            // nearby band, with cells at most eight projected pixels wide.
-            parent.loadingDetailAllowed=inView&&bandDistance>=nearFour
-                    &&projectedRange>=LodView.REFERENCE_FOCAL*(1<<level)/8;
+            parent.loadingDetailAllowed=range>=nearFour && view.retainedCellPixels(level,range)*activeZoom<=COVERAGE_TARGET_CELL_PIXELS;
         }
-        // Use the same coarse tier and close handoff band that already cover
-        // every orientation. The wider quality bands follow the current view.
-        boolean radialBackground=!inView&&radialSeedCoverage();
-        boolean prepareTurn=!inView&&!coveragePass&&flatProfile==null && (radialBackground
-                ? splitRadialCoverage(level,bandDistance,range,TURN_PREPARATION_CELL_PIXELS)
-                : camY>=65536&&view.scale()<=4
-                    &&view.turnCellPixels(level,Math.hypot(distance,camY-320))>TURN_PREPARATION_CELL_PIXELS);
-        boolean split=prepareTurn || !radialBackground&&(near || projectedRange<threshold);
-        if(split&&!near&&!prepareTurn&&!flatDetail&&globeHorizon==0&&view.valid()
-                &&view.retainedCellPixels(level,range)*view.magnification()<=1.75)split=false;
         blockedRefinement.remove(key);
-        if(split&&SLICED_SELECTION&&flatProfile==null&&!alreadySplit&&!prepareTurn&&!(coveragePass&&inView)&&(range>192||size>256)){
+        if(split&&SLICED_SELECTION&&flatProfile==null&&!coveragePass&&(range>192||size>256)){
             // Establish exact parent data before expanding children. A parent
             // too coarse to show must not delay the initial useful-size visible
             // tiles. That pass already bounds screen-space error; its leaves
@@ -3429,11 +3437,14 @@ public final class LodManager {
             // A staged zoom with a published radial footprint can also fill
             // its bounded tier directly. The unchanged position still has the
             // previous draw list available as fallback until this tier is ready.
-            boolean retainedZoomCoverage=zoomRefinement>1&&inView&&radialSeedCoverage()
+            boolean retainedZoomCoverage=zoomRefinement>1&&inZoomLens&&radialSeedCoverage()
                     &&camX==lastSelectX&&camY==lastSelectY&&camZ==lastSelectZ&&coverage>=LodSettings.radius();
-            // Being inside a huge tile does not make its far quadrants nearby.
-            // Only small tiles may bypass the frontier at the native handoff.
-            if(!retainedZoomCoverage&&(parent==null||!parent.isCompleteFor())){
+            // A 4x4 fallback mask covers at most grandchildren (depth 2 below a ready ancestor).
+            // Never split past depth 2 without a ready bridge mesh, or LodDrawSelection rolls
+            // back the visible great-grandchild whenever an offscreen sibling is unready.
+            if(inZoomLens&&readyDepth>=2&&(parent==null||!coverageMeshReady(parent))){
+                refinementFrontierPending=true;split=false;blockedRefinement.add(key);loadingMeshTiles.add(key);
+            }else if(!alreadySplit&&!retainedZoomCoverage&&(parent==null||!parent.isCompleteFor())){
                 refinementFrontierPending=true;split=false;blockedRefinement.add(key);
             }
         }
@@ -3441,12 +3452,47 @@ public final class LodManager {
         return split;
     }
 
-    private boolean splitRadialCoverage(int level,double bandDistance,double range) {
-        return splitRadialCoverage(level,bandDistance,range,COVERAGE_TARGET_CELL_PIXELS);
+    private double ringQuality(double distance,double vertical,double zoom){
+        // Stable curved globes stage an intermediate tier before the full preset.
+        if(globeHorizon>0 && distance>globeHorizon)return LOADING_COVERAGE_QUALITY;
+        double q=LodOverviewDetail.ringQuality(selectionFarQuality,vertical,distance,zoom);
+        return globeHorizon>0 && globeDetailTier==1?q*.5:q;
     }
 
-    private boolean splitRadialCoverage(int level,double bandDistance,double range,int cellPixels) {
-        return bandDistance<128||view.retainedCellPixels(level,range)>cellPixels;
+    private double activeRingZoom(){
+        double target=terrainZoomTarget(view);
+        double requested=LodZoom.requested();
+        if(requested>1.05){
+            target=Math.max(target,LodZoomViewTiers.target(requested,HALF_TERRAIN_ZOOM));
+        }
+        return target;
+    }
+
+    // Predictors can prepare terrain early, but cannot promote it beyond the
+    // final optical ring. A child is eligible only if its parent would split.
+    private boolean wantsRingSplit(int level,int tx,int tz){
+        return wantsRingSplit(level,tx,tz,0);
+    }
+
+    private boolean wantsRingSplit(int level,int tx,int tz,double heldZoom){
+        int span=tileSizeBlocks(level);
+        double distance=LodWorldBounds.distance(camX,camZ,tx*(double)span,tz*(double)span,span);
+        double vertical=altitudeGap(),range=Math.hypot(distance,vertical);
+        if(range<nearOne || level>1&&range<nearTwo || level>2&&range<nearFour)return true;
+        if(range<ringQuality(distance,vertical,1)*(1<<level))return true;
+        double target=Math.max(activeRingZoom(),LodZoomViewTiers.target(heldZoom,HALF_TERRAIN_ZOOM));
+        if(target<=1.05 || globeHorizon>0)return false;
+        if(!view.visible(tx*(double)span-camX,tz*(double)span-camZ,span,camY))return false;
+        return range<ringQuality(distance,vertical,target)*(1<<level)
+                && (!view.valid() || view.retainedCellPixels(level,range)*target>1.75);
+    }
+
+    private boolean withinRings(LodTile tile){
+        return withinRings(tile,0);
+    }
+
+    private boolean withinRings(LodTile tile,double heldZoom){
+        return tile.level==MAX_LEVEL || wantsRingSplit(tile.level+1,tile.tx>>1,tile.tz>>1,heldZoom);
     }
 
     private boolean retainParent(LodTile tile,double range) {
@@ -3601,11 +3647,11 @@ public final class LodManager {
         if(aimPlan!=null&&aimWaves.feedingBelt(System.nanoTime()))
             budget[0]=Math.min(budget[0],mainQueue.size()>512?96:256);
         boolean genFull = LodGenerator.queued.get() >= generationQueueLimit();
-        if(selectedLoadingCoverage&&radialSeedCoverage()){
+        if((selectedLoadingCoverage||overviewLevel>0&&!selectedZoomed)&&radialSeedCoverage()){
             // Finish the closest tiles before distributing samples across later
             // rings. A complete sample grid can mesh immediately.
             for(LodTile tile:leaves){
-                if(budget[0]<=0||genFull)break;
+                if(budget[0]<=0||genFull||overviewLevel>0&&LodGenerator.sparseOutstanding.get()>=48)break;
                 requestTileData(tile,4,now,budget,false,true,false,0);
             }
             return;
@@ -3634,6 +3680,10 @@ public final class LodManager {
             requestVisibleZoomData(now,budget);
             if(budget[0]<=0)return;
         }
+        // While zoomed in and refining, spend 100% of generation/mesh/VRAM bandwidth
+        // on the zoomed viewport instead of filling 360-degree offscreen rings behind us.
+        if(selectedZoomed && (zoomRefinementPending() || hasActiveAim() && aimWorkUntil!=0)
+                && coverage>=LodSettings.radius())return;
         // Complete nearby columns first, reserving at least a quarter of each
         // refill for the original progressive background pass. A large far world
         // cannot starve the first view, nor can a busy near band starve the horizon.
@@ -3756,8 +3806,10 @@ public final class LodManager {
         LodStore.Region r=store.regions.get(regionKeyOf(t.level,t.tx,t.tz));
         if(LodAimTrace.active!=null&&focus)LodAimTrace.active.eligible(t,r!=null&&r.state==LodStore.REGION_LOADED);
         if(r==null||r.state!=LodStore.REGION_LOADED)return;
-        boolean priorityBatch=loadingCoverage||LodLoading.turbo()||focus&&aimed(t.key);
-        boolean allowBatch=priorityBatch||(!hasActiveAim()||aimWorkUntil==0)
+        boolean aimBurst=hasActiveAim()&&(extraAimWork||aimWaves.feedingBelt(System.nanoTime())
+                ||aimWaves.pressingCold()&&System.nanoTime()<aimWorkUntil-4_500_000_000L);
+        boolean priorityBatch=loadingCoverage||overviewLevel>0&&!selectedZoomed||LodLoading.turbo()||focus&&aimed(t.key);
+        boolean allowBatch=priorityBatch||(focus&&selectedZoomed&&!aimBurst||!hasActiveAim()||aimWorkUntil==0)
                 &&LodGenerator.sparseOutstanding.get()<48&&mainQueue.size()<64;
         if(allowBatch&&t.level>=3&&pass>=4){
             int batchStatus=tryRequestTileBatch(t,now);
@@ -3868,7 +3920,8 @@ public final class LodManager {
         // The source/front can complete hundreds of adjacent one-block
         // jobs together. Use spare capacity without expanding the existing
         // one-millisecond CPU deadline or consuming the ordinary slot.
-        int limit=aim!=null&&LodSurfaceSurvey.waves()?(extraAimWork?32:20):4;
+        int limit=aim!=null&&LodSurfaceSurvey.waves()?(extraAimWork?32:20)
+                :(selectedZoomed&&!loadingCoverage&&zoomRefinementPending()?12:4);
         // Fresh raw columns can invalidate their wider L3 support before
         // the render owner sees even its first version. Rebuild a missing
         // support in parallel with the raw wave; do not force the viewer
@@ -3941,7 +3994,7 @@ public final class LodManager {
 
     private boolean submitMesh(LodTile t,long now,boolean priority,boolean foreground,boolean support,boolean seal){
         if (t.covered || t.meshPending || t.meshInputVersion == t.meshedVersion&&(!seal||t.waveEdges) || !t.isCompleteFor()
-                || blockedRefinement.contains(t.key)&&!aimed(t.key))
+                || blockedRefinement.contains(t.key)&&!aimed(t.key)&&!loadingMeshTiles.contains(t.key))
             return false;
         boolean recovering=false;
         if(uploadRetries!=null){
@@ -4024,6 +4077,7 @@ public final class LodManager {
     private long meshWorkPriority(LodTile tile){
         if(aimed(tile.key))return 0;
         double priority=tileDistance(tile);
+        if(selectedZoomed&&!Double.isFinite(tile.workPriority))priority+=1_000_000;
         if(loadingMeshTiles.contains(tile.key)){
             // Keep final detail physically near the player first. Above that
             // band, useful coverage precedes imperceptible distant refinement.
@@ -4125,9 +4179,9 @@ public final class LodManager {
     }
 
     private boolean neededMeshResult(LodTile tile){
-        if(aimed(tile.key))return true;
+        if(aimed(tile.key)||loadingMeshTiles.contains(tile.key))return true;
         return !blockedRefinement.contains(tile.key)
-                &&(generationLeaves.contains(tile.key)||drawTileKeys.contains(tile.key)||loadingMeshTiles.contains(tile.key));
+                &&(generationLeaves.contains(tile.key)||drawTileKeys.contains(tile.key));
     }
 
     private boolean gpuMeshPinned(LodTile tile){
@@ -4267,6 +4321,13 @@ public final class LodManager {
             if(slice>0)drainMainQueue(deadline);
             frameWorkNanos+=System.nanoTime()-begin;
         }
+        // Commit an already-finished selection before scheduling meshes/data so a completed
+        // zoom tier never starves in phase 11 behind mesh/data work and feeds them immediately.
+        if(selectionBuild!=null&&selectionBuild.phase==11&&frameWorkNanos<workLimit(2_800_000L)){
+            long start=System.nanoTime();
+            stepSelectionBuild(start+Math.min(1_000_000L,workLimit(3_500_000L)-frameWorkNanos),true);
+            frameWorkNanos+=System.nanoTime()-start;
+        }
         // Schedule completed tiles onto mesh workers BEFORE background selection and
         // GPU noise pump so meshExec never sits idle behind frame-budgeted tree work.
         if(frameWorkNanos<workLimit(3_500_000L)){
@@ -4278,10 +4339,10 @@ public final class LodManager {
             requestData(System.currentTimeMillis());
             frameWorkNanos+=System.nanoTime()-begin;
         }
-        if(selectionBuild!=null&&frameWorkNanos<workLimit(3_000_000L)){
+        if(selectionBuild!=null&&frameWorkNanos<workLimit(3_600_000L)){
             long start=System.nanoTime();
             long slice=extraAimWork&&aimPromotion?1_650_000L:1_000_000L;
-            stepSelectionBuild(start+Math.min(slice,workLimit(3_000_000L)-frameWorkNanos),frameWorkNanos<workLimit(1_000_000L));
+            stepSelectionBuild(start+Math.min(slice,workLimit(4_000_000L)-frameWorkNanos),frameWorkNanos<workLimit(2_500_000L));
             frameWorkNanos+=System.nanoTime()-start;
         }
         if(cacheDir!=null&&(currentCacheSave!=null||!cacheSaves.isEmpty())){
@@ -4312,7 +4373,15 @@ public final class LodManager {
         lastEyeX=eyeX;lastEyeY=eyeY;lastEyeZ=eyeZ;
         double zoom = LodZoom.magnification();
         view.update(modelView,gameProj,Minecraft.getMinecraft().displayWidth,Minecraft.getMinecraft().displayHeight,zoom);
-        if(Config.lodLoadingSpeed==LodLoading.ZOOM_PRIORITY || aimPlan!=null)prepareAim(eyeX,eyeY,eyeZ);
+        double requestedZoom=LodZoom.requested();
+        boolean wheel=requestedZoom!=lastRequestedZoom&&lastRequestedZoom>1.05&&requestedZoom>1.05;
+        if(requestedZoom!=lastRequestedZoom){
+            boolean wasZoom=lastRequestedZoom>1.05,isZoom=requestedZoom>1.05;
+            lastRequestedZoom=requestedZoom;
+            if(wasZoom!=isZoom||isZoom){surfaceDirty=true;selectionDirty=true;}
+        }
+        if(Config.lodLoadingSpeed==LodLoading.ZOOM_PRIORITY || aimPlan!=null||panSurfaces.size()>0)
+            prepareAim(eyeX,eyeY,eyeZ,wheel);
         if(zoomStillSince!=0 || Config.lodLoadingSpeed>=LodLoading.ZOOM_BURST)
             updateZoomDispatch(System.nanoTime(),view.revision(),cameraX,cameraY,cameraZ,
                     LodLoading.boostZoom(zoomDetailLimit,LodZoom.requested(),generationHeight)
@@ -4415,6 +4484,15 @@ public final class LodManager {
 
     // ------------------------------------------------------------------------------------------------
 
+    private final LodDetailLegend detailLegend=new LodDetailLegend();
+
+    public static void drawDetailLegend(Minecraft mc){
+        LodManager m=instance;
+        if(m==null || !m.gpuReady || !m.frameDrawn || !Config.lodEnabled || !LodLoading.detailColors
+                || DEBUG_NO_DRAW || mc.currentScreen!=null)return;
+        m.detailLegend.draw(mc,m.visible);
+    }
+
     void updateVisibility(boolean canCullHorizon) {
         if(!visibilityState.reuse(drawTilesRevision,drawGeometryRevision,frustumCache.revision(),horizon,horizon.drawRevision(),canCullHorizon)){
             List<LodTile> reused=previousVisible;previousVisible=visible;visible=reused;visible.clear();
@@ -4480,6 +4558,7 @@ public final class LodManager {
         } catch (InterruptedException ignored) {
         }
         meshResults.clear();
+        detailLegend.destroy();
         if (gpuReady)
             gpu.destroy();
         gpuReady = false;

@@ -8,7 +8,7 @@ public final class GuiLodSettings extends GuiScreen {
     private static final int[] DISTANCES=LodSettings.distances();
     private static final int[] QUALITIES={32,64,128,256,512};
     private static final String[] QUALITY_NAMES={"Low","Medium","High","Ultra","Extreme"};
-    private static final int[] SATELLITE_DETAILS={0,160,192,224,256,512};
+    private static final int[] SATELLITE_DETAILS=LodOverviewDetail.PRESETS;
     private static final int[] BUDGETS={0,512,1024,2048,3072,4096,6144,8192};
     private static final int[] THREADS={0,1,2,3,4,6,8};
     private static final String[] LOADING_NAMES={"Smooth","Balanced","Fast","Zoom burst","Zoom priority"};
@@ -48,7 +48,9 @@ public final class GuiLodSettings extends GuiScreen {
         buttonList.add(new GuiButton(200,width/2-100,height-32,I18n.getString("gui.done")));
     }
     private String satelliteDetailText(){
-        return "Satellite detail: "+(satelliteDetail==0?"Auto":satelliteDetail==512?"Full":Integer.toString(satelliteDetail));
+        for(int i=1;i<SATELLITE_DETAILS.length;i++)
+            if(satelliteDetail==SATELLITE_DETAILS[i])return "Satellite detail: "+QUALITY_NAMES[i-1];
+        return "Satellite detail: Auto";
     }
     private String curvatureText(){return Config.fixedFunction?"Curvature: Shader only":"Curvature: "+(curvature?curvatureStrength+"%":"Off");}
 
@@ -116,7 +118,7 @@ public final class GuiLodSettings extends GuiScreen {
         }
         if(row>=72&&row<92)hint=mouseX<width/2?"VRAM budget limits new terrain allocations.":"High GPU sends larger terrain noise batches to the GPU.";
         if(row>=96&&row<116)hint=mouseX<width/2?"Generation prepares unexplored terrain in singleplayer.":"Disk-cache changes apply when entering the next world.";
-        if(row>=120&&row<140)hint=mouseX<width/2?"Higher detail in wide satellite views, up to your LOD detail setting.":
+        if(row>=120&&row<140)hint=mouseX<width/2?"Auto follows LOD detail. Pick a preset to set orbital detail separately.":
                 Config.fixedFunction?"Curvature requires the shader renderer.":"Cycle curvature strength. Higher percentages bend the horizon more.";
         drawCenteredString(fontRenderer,hint,width/2,y,0xCCCCCC);
         String zoomKey=LodZoom.key==null?"C":GameSettings.getKeyDisplayString(LodZoom.key.keyCode);

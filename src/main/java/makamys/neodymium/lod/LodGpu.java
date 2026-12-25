@@ -61,7 +61,7 @@ public final class LodGpu {
     private final Matrix4f compositeToSource = new Matrix4f(), compositeToTarget = new Matrix4f();
     private final FloatBuffer compositeMatrix = BufferUtils.createFloatBuffer(16);
     private boolean compositeSourceGlobe;
-    private static final int COMPOSITE_KEY_SIZE=86;
+    private static final int COMPOSITE_KEY_SIZE=87;
     private final int[] compositeKey=new int[COMPOSITE_KEY_SIZE],cachedCompositeKey=new int[COMPOSITE_KEY_SIZE],candidateCompositeKey=new int[COMPOSITE_KEY_SIZE];
     private final IntBuffer compositeViewport=BufferUtils.createIntBuffer(16);
     private boolean compositeValid,candidateCompositeValid;
@@ -211,7 +211,7 @@ public final class LodGpu {
     private int uSurfaceHoles;
     private final IntBuffer surfaceHoles=BufferUtils.createIntBuffer(LodSurfaceCut.WORDS);
     public long partialParentDraws;
-    private int uRimPass,uRim;
+    private int uRimLevelPlusOne,uRim,uDetailColors;
     private final IntBuffer rimData=BufferUtils.createIntBuffer(64*4);
     public long cutRimQuads,cutBackingBytes;
     private int uModelView, uProj, uRenderOffset, uFogColor, uFogStartEnd, uFogMode, uFogDensity, uSkyLight,
@@ -302,7 +302,13 @@ public final class LodGpu {
         uLinearFogStrength=glGetUniformLocation(program,"linearFogStrength");
         uFallbackMask=glGetUniformLocation(program,"fallbackMask");uFallbackRect=glGetUniformLocation(program,"fallbackRect");
         uSurfaceHoles=glGetUniformLocation(program,"surfaceHoles[0]");
-        uRimPass=glGetUniformLocation(program,"rimPass");uRim=glGetUniformLocation(program,"rim[0]");
+        uRimLevelPlusOne=glGetUniformLocation(program,"rimLevelPlusOne");uRim=glGetUniformLocation(program,"rim[0]");
+        uDetailColors=glGetUniformLocation(program,"detailColors");
+        int previousProgram=glGetInteger(GL_CURRENT_PROGRAM);
+        glUseProgram(program);
+        glUniform1(glGetUniformLocation(program,"palette[0]"),
+                BufferUtils.createIntBuffer(LodDetailLegend.COLORS.length).put(LodDetailLegend.COLORS).flip());
+        glUseProgram(previousProgram);
         uEyeToWorld=glGetUniformLocation(program,"eyeToWorld");
         uInverseProjection=glGetUniformLocation(program,"inverseProjection");
         uAtlas = glGetUniformLocation(program, "atlas");
@@ -1110,7 +1116,7 @@ public final class LodGpu {
                 // Attribute-free, with the same projection, depth, discard
                 // mask and atlas as the parent. No GPU memory allocation.
                 glBindVertexArray(vao);
-                glUniform1i(uRimPass,1);
+                glUniform1i(uRimLevelPlusOne,tile.level+1);
                 for(int i=0;i<words;){
                     int n=Math.min(words-i,rimData.capacity());
                     rimData.clear();rimData.put(edges.rimData(),i,n);rimData.flip();
@@ -1118,7 +1124,7 @@ public final class LodGpu {
                     glDrawArrays(GL_TRIANGLES,0,n/4*6);
                     ++submittedDraws;submittedVertices+=n/4*6;cutRimQuads+=n/4;i+=n;
                 }
-                glUniform1i(uRimPass,0);
+                glUniform1i(uRimLevelPlusOne,0);
                 glBindVertexArray(pages.get(tile.gpuPage).vao);
             }
         }
@@ -1204,6 +1210,7 @@ public final class LodGpu {
         compositeKey[n++]=Float.floatToIntBits(eyeRadius);
         compositeKey[n++]=skyLightRgb;compositeKey[n++]=fogMode;compositeKey[n++]=fogEnabled?1:0;compositeKey[n++]=flatTerrain?1:0;
         compositeKey[n++]=LodSettings.radius();compositeKey[n++]=LodColors.version;
+        compositeKey[n++]=LodLoading.detailColors?1:0;
         int[] lightmap=mc.entityRenderer.lightmapColors;
         int skyLightHash = 0;
         // LOD vertices sample only the zero-block-light column. The other
@@ -1456,6 +1463,7 @@ public final class LodGpu {
         glUniform2i(uCamChunk, camChunkX, camChunkZ);
         glUniform1f(uRealFar, realFar);
         glUniform1i(uFlatTerrain, flatTerrain ? 1 : 0);
+        glUniform1i(uDetailColors,LodLoading.detailColors?1:0);
         if(flatTerrain)glUniform1f(uFlatTextureEnd, Math.max(400,320+makamys.neodymium.config.Config.lodQuality));
         glUniform1f(uWaterYOffset, waterYOffset);
         float eyeRadius = WorldCurvature.radiusAtEye(-offY);

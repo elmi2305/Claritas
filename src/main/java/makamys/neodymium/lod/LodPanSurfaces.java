@@ -17,6 +17,7 @@ final class LodPanSurfaces {
     private LodLongSet unique;
     private int size,top;
     private boolean panning;
+    private double wheelZoom;
     private LodHorizonFocus.Aim origin,previous;
 
     int size(){return panning?size:0;}
@@ -24,29 +25,39 @@ final class LodPanSurfaces {
     long key(int i){return keys[i];}
     void clear(){
         if(size>0)unique.clear();
-        origin=previous=null;size=top=0;panning=false;
+        origin=previous=null;size=top=0;panning=false;wheelZoom=0;
     }
 
     private static double sq(double x){return x*x;}
     private boolean continuous(LodHorizonFocus.Aim a){
-        if(previous==null||origin==null||a.zoom()!=origin.zoom()
+        if(previous==null||origin==null
                 ||Math.abs(a.x()-origin.x())>3||Math.abs(a.z()-origin.z())>3
-                ||Math.abs(a.y()-origin.y())>2||Math.abs(a.px()-origin.px())>.05*origin.px()
-                ||Math.abs(a.py()-origin.py())>.05*origin.py())return false;
+                ||Math.abs(a.y()-origin.y())>2)return false;
+        // Compare the underlying projection. Wheel stops scale both axes,
+        // including during the animation from the previous stop.
+        double ratio=a.zoom()/origin.zoom();
+        if(Math.abs(a.px()/ratio-origin.px())>.05*origin.px()
+                ||Math.abs(a.py()/ratio-origin.py())>.05*origin.py())return false;
         // A snap to an unrelated direction is a new view. Slow pitch and
         // yaw can cross many narrower predictor thresholds without making
         // the still-visible half of the old surface coarse again.
         return sq(a.fx()-previous.fx())+sq(a.fy()-previous.fy())+sq(a.fz()-previous.fz())
-                <=sq(1.5/Math.min(a.px(),a.py()));
+                <=sq(1.5/Math.max(Math.min(a.px(),a.py()),Math.min(previous.px(),previous.py())));
     }
 
     boolean observe(LodHorizonFocus.Aim next){
         if(next==null){clear();return false;}
         boolean keep=continuous(next);
         if(!keep){clear();origin=next;}
+        else if(next.zoom()!=previous.zoom()){
+            // Keep at most one extra stop, and only for the outgoing footprint.
+            wheelZoom=Math.min(previous.zoom(),next.zoom()*2);
+        }
         previous=next;
         return keep;
     }
+
+    double wheelZoom(){return wheelZoom;}
 
     void capture(LodHorizonFocus.Plan outgoing,LodLongSet drawn,java.util.List<LodTile> visible){
         if(previous==null)return;
@@ -76,7 +87,17 @@ final class LodPanSurfaces {
         // frustum and published draw agree. Never widen source demand.
         // The ordinary publication proof still checks current source,
         // mesh, origin, native ownership and the new full parent mask.
-        n=append(spare,n,drawn,visible);
+        if(wheelZoom>0){
+            // Include ordinary intermediate levels too. Once the request plan
+            // changes, the old list may be the only record of those meshes.
+            for(LodTile t:visible){
+                if(n==CAP)break;
+                if(t.level>=3&&!t.waveEdges)continue; // never transferable by publishSurface
+                if(!drawn.contains(t.key)||!unique.add(t.key))continue;
+                spare[n++]=t.key;
+                top=Math.max(top,t.level);
+            }
+        }else n=append(spare,n,drawn,visible);
         for(int i=0;i<size&&n<CAP;i++){
             long key=keys[i];
             if(!unique.add(key))continue;

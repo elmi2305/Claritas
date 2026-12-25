@@ -167,30 +167,46 @@ public final class LodSampler {
      * under an overhang or a constructed underside can also identify a short exposed gap. */
     private static void scanFull(LodSample sample, int i, Column col, int top, LodVegetation.Builder detail) {
         int roof = -1, base = -1, roofId = 0, baseId = 0;
-        int groundTop = top;
+        int groundTop = top, detachedBase = -1, solidDepth = 0;
         boolean authoritative = sample.source != LodSample.SOURCE_GENERATED;
         for (int y = top; y >= 0; --y) {
             int id = col.id(y);
             if (isSurface(id)) {
-                if (roof < 0 && !isTree(id)) {
+                if (roof < 0 && !isTree(id) || detachedBase >= 0) {
                     // The exposed water/ice surface must survive a sealed cave
                     // beneath its floor. That buried ceiling is not an exposed
                     // bridge; detaching it would sample away the entire ocean.
                     Material material=Block.blocksList[id].blockMaterial;
                     if(material.isLiquid()||material==Material.ice)break;
-                    roof = y;
-                    roofId = id;
+                    if(roof<0){
+                        roof = y;
+                        roofId = id;
+                    }
+                    // The first gap may be a room inside a sky build. Search
+                    // through thin floors for open sky underneath, but never
+                    // look through a lake or a thick ground mass for caves.
+                    if(detachedBase>=0 && (isTree(id)||++solidDepth>=DETACHED_AIR_GAP))break;
                 }
                 base = y;
                 baseId = id;
-            } else if (roof >= 0 && (base - y >= DETACHED_AIR_GAP
-                    || authoritative && id == 0 && y == base - 1
+            } else if (roof >= 0 && base!=detachedBase && (base - y >= DETACHED_AIR_GAP
+                    || detachedBase<0 && authoritative && id == 0 && y == base - 1
                         && (isBuiltRoof(baseId) || col.skyLight(y) >= MIN_EXPOSED_SKYLIGHT))) {
-                sample.detached[i] = DetachedSurface.pack(base, roof + 1, state(col, roof, roofId),
-                        state(col, base, baseId), sample.biome[i] & 255);
+                detachedBase=base;
+                solidDepth=0;
                 groundTop = y;
-                break;
             }
+        }
+        if(detachedBase>=0){
+            int bottomState=state(col,detachedBase,col.id(detachedBase));
+            int topState=state(col,roof,roofId);
+            long surface=DetachedSurface.pack(detachedBase,roof+1,topState,bottomState,sample.biome[i]&255);
+            if(bottomState!=topState){
+                int end=detachedBase+1;
+                while(end<roof&&state(col,end,col.id(end))==bottomState)++end;
+                surface=DetachedSurface.withFoundation(surface,end-detachedBase);
+            }
+            sample.detached[i]=surface;
         }
         scan(sample, i, col, groundTop);
         detail.scan(i, col, top, sample.biome[i] & 255, sample.detached[i]);

@@ -98,7 +98,7 @@ public class LodRequestedDetailCheck {
         classify.invoke(manager,8,2,-7,turnDistance);
         if(!turn.loadingDetailAllowed)throw new AssertionError("Actual pre-turn useful loading terrain was rejected");
         set("view",LodProjectionConeCheck.camera(-98.659808,60,.396162));classify.invoke(manager,8,2,-7,turnDistance);
-        if(!turn.retainedDetailAllowed||turn.loadingDetailAllowed)throw new AssertionError("Actual thirty-degree turn unloaded retained terrain or admitted overly coarse fresh terrain");
+        if(!turn.retainedDetailAllowed||!turn.loadingDetailAllowed)throw new AssertionError("Thirty-degree turn changed radial preview eligibility");
         LodTile returned=tile(5,1,-4,true);returned.wasDrawn=true;
         double returnDistance=LodMath.distToSquare(240.5,328.5,512,-2048,512);
         set("view",LodProjectionConeCheck.camera(51.340192,60,.396162));classify.invoke(manager,5,1,-4,returnDistance);
@@ -143,13 +143,13 @@ public class LodRequestedDetailCheck {
         splits.add(offscreen.key);
         set("drawTiles",new java.util.ArrayList<LodTile>());
         Method publish=LodManager.class.getDeclaredMethod("publishDrawSelection",java.util.List.class,
-                LodLongSet.class,java.util.IdentityHashMap.class);
+                LodLongSet.class,java.util.IdentityHashMap.class,java.util.IdentityHashMap.class);
         publish.setAccessible(true);
         if ((boolean)ready.invoke(manager,offscreen)) throw new AssertionError("Unpublished coarse mesh was admitted");
         LodLongSet keys=new LodLongSet();keys.add(offscreen.key);
-        publish.invoke(manager,java.util.List.of(offscreen),keys,new java.util.IdentityHashMap<>());
+        publish.invoke(manager,java.util.List.of(offscreen),keys,new java.util.IdentityHashMap<>(),null);
         keys=new LodLongSet();keys.add(coarser.key);
-        publish.invoke(manager,java.util.List.of(coarser),keys,new java.util.IdentityHashMap<>());
+        publish.invoke(manager,java.util.List.of(coarser),keys,new java.util.IdentityHashMap<>(),null);
         if (offscreen.wasDrawn || keys.contains(offscreen.key) || !(boolean)ready.invoke(manager,offscreen))
             throw new AssertionError("The offscreen fallback did not survive temporary coarsening");
         offscreen.meshComplete=false;
@@ -225,23 +225,23 @@ public class LodRequestedDetailCheck {
             throw new AssertionError("Offscreen witness does not distinguish the radial target from the worst-case cone");
         LodTile covered = tile(level, 0, tz, true);
         splits.remove(covered.key);
-        if ((boolean) classify.invoke(manager, level, 0, tz, distance))
-            throw new AssertionError("A seeded background tile still refined for the hypothetical turn");
+        if (!(boolean) classify.invoke(manager, level, 0, tz, distance))
+            throw new AssertionError("Looking away reduced the requested satellite detail");
 
         int coarse = 13, farZ = -2;
         int coarseSpan = LodMath.tileSizeBlocks(coarse);
         double coarseDistance = -(farZ + 1d) * coarseSpan;
+        tile(coarse,0,farZ,true);
         if (away.visible(0, farZ * (double) coarseSpan, coarseSpan, y)
                 || !(boolean) classify.invoke(manager, coarse, 0, farZ, coarseDistance))
             throw new AssertionError("The background lost its unzoomed coverage floor");
 
-        // The old wide lens put this cell below the 1.75 px split floor.
-        // Keep the same tile and turn, with enough focal length to resolve it.
+        // Rotating and changing the base FOV must preserve the split.
         LodView toward = LodProjectionConeCheck.camera(180, 45, 1.0);
         set("view", toward);
         if (!toward.visible(0, tz * (double) span, span, y)
                 || !(boolean) classify.invoke(manager, level, 0, tz, distance))
-            throw new AssertionError("Turning toward the same tile did not restore visible detail");
+            throw new AssertionError("Turning toward the same tile changed its ring");
 
         set("camY", 175d);
         set("nearOne", 512d);
@@ -249,8 +249,8 @@ public class LodRequestedDetailCheck {
         int nearLevel = 1, nearZ = -9;
         LodTile near = tile(nearLevel, 0, nearZ, true);
         splits.remove(near.key);
-        if ((boolean) classify.invoke(manager, nearLevel, 0, nearZ, 256d))
-            throw new AssertionError("Offscreen near terrain requested full block detail");
+        if (!(boolean) classify.invoke(manager, nearLevel, 0, nearZ, 256d))
+            throw new AssertionError("Offscreen near terrain lost full block detail");
         if (!(boolean) classify.invoke(manager, nearLevel, 0, -3, 64d))
             throw new AssertionError("Offscreen coverage lost the close native handoff band");
         set("view", LodProjectionConeCheck.camera(180, 0, .2));
@@ -262,16 +262,16 @@ public class LodRequestedDetailCheck {
         set("drawTiles",java.util.List.of(tile));
         LodLongSet keys=new LodLongSet();keys.add(tile.key);
         set("drawTileKeys",keys);set("maskRevision",73L);
-        Method publish=LodManager.class.getDeclaredMethod("publishDrawSelection",java.util.List.class,LodLongSet.class,java.util.IdentityHashMap.class);
+        Method publish=LodManager.class.getDeclaredMethod("publishDrawSelection",java.util.List.class,LodLongSet.class,java.util.IdentityHashMap.class,java.util.IdentityHashMap.class);
         publish.setAccessible(true);
         var masks=new java.util.IdentityHashMap<LodTile,Integer>();
-        publish.invoke(manager,java.util.List.of(tile),keys,masks);
+        publish.invoke(manager,java.util.List.of(tile),keys,masks,null);
         Field revision=LodManager.class.getDeclaredField("drawTilesRevision");revision.setAccessible(true);
         Field nativeMask=LodManager.class.getDeclaredField("maskRevision");nativeMask.setAccessible(true);
         if(revision.getLong(manager)!=0||nativeMask.getLong(manager)!=73)
             throw new AssertionError("Identical draws churned visibility or native ownership");
         masks.put(tile,4);
-        publish.invoke(manager,java.util.List.of(tile),keys,masks);
+        publish.invoke(manager,java.util.List.of(tile),keys,masks,null);
         if(revision.getLong(manager)!=1||nativeMask.getLong(manager)!=Long.MIN_VALUE||tile.drawCoverageMask!=4)
             throw new AssertionError("Changed fallback mask did not invalidate the published draw");
     }

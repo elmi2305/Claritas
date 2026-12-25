@@ -151,7 +151,7 @@ public final class LodGpuNoise {
     static int batchColumns(){
         if(Config.lodGpuWork==0)return 0;
         if(LodLoading.turbo()||LodManager.isLoadingCoverage())return MAX_COLUMNS;
-        if(highWork()||LodManager.burstGpuAim())return HIGH_WORK_COLUMNS;
+        if(highWork()||LodManager.burstGpuAim()||LodManager.boostingZoom()||LodManager.refiningOverview())return HIGH_WORK_COLUMNS;
         return LodManager.activeGpuAim()?256:128;
     }
     private static boolean highWork(){return Config.lodGpuWork==2||LodLoading.turbo()||LodManager.acceleratedGpuAim();}
@@ -217,7 +217,7 @@ public final class LodGpuNoise {
                 }finally{batch.release();}
             }
             int dispatched=0,limit=(LodLoading.turbo()||LodManager.isLoadingCoverage())?slots.length
-                    :(highWork()||LodManager.burstGpuAim())?2:1;
+                    :(highWork()||LodManager.burstGpuAim()||LodManager.boostingZoom())?2:1;
             // Slots already hold up to MAX_COLUMNS columns. When recovering, send
             // one coalesced survey packet, without a new queue, an
             // additional dispatch, or more than 128 completions.

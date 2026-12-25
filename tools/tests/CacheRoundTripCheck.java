@@ -35,7 +35,7 @@ public class CacheRoundTripCheck {
         File file=LodRegionIO.fileFor(directory,5,-3,3);
         byte[] sparseBytes;
         try (var input=new java.util.zip.GZIPInputStream(Files.newInputStream(file.toPath()))) { sparseBytes=input.readAllBytes(); }
-        // A dense all-zero legacy snapshot must serialize to the same V18 bytes,
+        // A dense all-zero legacy snapshot must serialize to the same bytes,
         // and a preexisting non-authoritative surface must be cleared during merge.
         var denseEmpty=new LodRegionIO.TileData(empty.level,empty.tx,empty.tz,empty.height,empty.color,empty.aux,
                 empty.topState,empty.sideState,empty.ground,empty.groundColor,empty.flags,new long[LodMath.CELL_COUNT]);
@@ -53,6 +53,15 @@ public class CacheRoundTripCheck {
         tile.height[0]=0;tile.color[0]=0;tile.flags[0]=0;tile.setDetached(0,0);
         if(tile.detachedAt(0)!=0||empty.detached!=null)throw new AssertionError("Zero clear or empty snapshot alias");
         if(copy.height[0]!=123||copy.color[0]!=456||copy.flags[0]!=3||copy.detached[0]!=789)throw new AssertionError("Snapshot aliases live arrays");
+        copy.flags[1]=3;
+        LodRegionIO.write(directory,5,-3,3,List.of(copy));
+        byte[] legacy;
+        try(var input=new java.util.zip.GZIPInputStream(Files.newInputStream(file.toPath()))){legacy=input.readAllBytes();}
+        java.nio.ByteBuffer.wrap(legacy).putInt(4,18);
+        try(var output=new java.util.zip.GZIPOutputStream(Files.newOutputStream(file.toPath()))){output.write(legacy);}
+        var refresh=LodRegionIO.read(directory,5,-3,3,true).get(0);
+        if(refresh.flags[0]!=0||refresh.flags[1]!=3||LodRegionIO.read(directory,5,-3,3,false).get(0).flags[0]!=3)
+            throw new AssertionError("Legacy sky refresh must preserve ordinary cells and multiplayer data");
         LodRegionIO.write(directory,5,-3,3,Collections.singletonList(frame(0)));
         ExecutorService threads=Executors.newFixedThreadPool(5);List<Future<?>> jobs=new ArrayList<>();
         try{

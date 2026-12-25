@@ -239,8 +239,8 @@ public class Config extends BTWAddon {
         config.registerBoolean("parallelMeshBuilding", false, "Build chunk meshes in parallel on multiple threads. Significantly improves chunk rebuild performance but may cause issues on some systems. Experimental feature.");
         config.registerBoolean("lodEnabled", true, "Render simplified level-of-detail terrain beyond the normal render distance.");
         config.registerInt("lodDistance", 32, 16, makamys.neodymium.lod.LodSettings.FULL_WORLD / 16, "LOD distance in chunks, including the Full World value.");
-        config.registerInt("lodQuality", 128, 16, 512, "LOD detail. Terrain cells are never larger than (distance / lodQuality) blocks, so detail falls off gradually with distance. Higher = more detail, more GPU and generation work.");
-        config.registerInt("lodSatelliteDetail", 0, 0, 512, "Detail ceiling for wide satellite views. 0 is Auto. 512 uses the full LOD detail setting.");
+        config.registerInt("lodQuality", 128, 16, 512, "LOD detail. Higher settings extend fine terrain rings in every direction.");
+        config.registerInt("lodSatelliteDetail", 0, 0, 512, "Satellite detail. Auto (0) follows LOD detail. Low 128, Medium 160, High 192, Ultra 256, Extreme 512.");
         config.registerBoolean("lodGenerate", true, "In singleplayer, generate LOD data for terrain that hasn't been explored yet (in the background, on the integrated server thread).");
         config.registerInt("lodGenBudgetMs", 20, 0, 40, "At most this many milliseconds per server tick may be spent generating LOD data for unexplored terrain (only the idle part of the tick is used).");
         config.registerBoolean("lodDiskCache", true, "Cache LOD data on disk (in the neodymium-lod folder) so it doesn't need to be regenerated.");

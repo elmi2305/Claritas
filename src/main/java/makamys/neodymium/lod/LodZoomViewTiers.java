@@ -2,7 +2,7 @@ package makamys.neodymium.lod;
 
 import java.util.Arrays;
 
-/** Save the useful refinement already reached in recent directions at this world position. */
+/** Save the useful optical zoom refinement already reached in recent directions at this world position. */
 final class LodZoomViewTiers {
     static final int FIRST_TIER = 2;
     private static final int RECENT_VIEWS = 8;
